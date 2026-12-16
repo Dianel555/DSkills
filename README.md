@@ -25,6 +25,7 @@ CLI tools skills for AI coding assistants (Claude Code, Codex, Antigravity CLI).
 | [ledger-tasks-yylo](skills/ledger-tasks-yylo/) | Retrieve YYLO Ledger records by ID, discover PDRs and artifacts, and manage tasks and dependencies |
 | [plan-ledger-tasks-yylo](skills/plan-ledger-tasks-yylo/) | Create a PDR and implementation-sized Ledger tasks |
 | [wiki-yylo](skills/wiki-yylo/) | Find and maintain durable Markdown knowledge as revisioned Ledger Records |
+| [health-vietnam-lab-interpreter](skills/health-vietnam-lab-interpreter/) | Interpret routine clinical lab results (HbA1c, lipids, CKD-EPI 2021 eGFR, FIB-4, HOMA-IR, SI units) via Health Vietnam's zero-auth Remote MCP |
 
 ### Python Skill Dependencies
 
