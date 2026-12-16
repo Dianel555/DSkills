@@ -141,6 +141,13 @@
       "source": "./skills/wiki-yylo",
       "strict": false,
       "skills": ["./"]
+    },
+    {
+      "name": "health-vietnam-lab-interpreter",
+      "description": "Interpret routine clinical lab results (HbA1c, lipids, CKD-EPI 2021 eGFR, FIB-4, HOMA-IR, SI units) via Health Vietnam's zero-auth Remote MCP and 8-language guides",
+      "source": "./skills/health-vietnam-lab-interpreter",
+      "strict": false,
+      "skills": ["./"]
     }
   ]
 }
