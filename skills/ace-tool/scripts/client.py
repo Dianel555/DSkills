@@ -445,9 +445,7 @@ class AceToolClient:
         blob_names = self._get_blob_names(project_root)
         payload = self._build_old_payload(final_prompt, chat_history, language_guideline, blob_names)
 
-        resp = self._post_bounded(
-            build_api_url(self.base_url, "/chat-stream"), payload, headers=self._get_headers()
-        )
+        resp = self._post_bounded(build_api_url(self.base_url, "/chat-stream"), payload, headers=self._get_headers())
         raw_text = self._parse_streaming_response(resp.text)
         enhanced = self._extract_enhanced_prompt(raw_text)
         enhanced = self._replace_tool_names(enhanced)
@@ -463,9 +461,7 @@ class AceToolClient:
         blob_names = self._get_blob_names(project_root)
         payload = self._build_old_payload(raw_prompt, chat_history, language_guideline, blob_names)
 
-        resp = self._post_bounded(
-            build_api_url(self.base_url, "/chat-stream"), payload, headers=self._get_headers()
-        )
+        resp = self._post_bounded(build_api_url(self.base_url, "/chat-stream"), payload, headers=self._get_headers())
         raw_text = self._parse_streaming_response(resp.text)
         enhanced = self._extract_enhanced_prompt(raw_text)
         enhanced = self._replace_tool_names(enhanced)
@@ -525,9 +521,7 @@ class AceToolClient:
         with httpx.Client(timeout=selected_timeout) as client:
             with client.stream("POST", url, headers=headers, json=payload) as resp:
                 self._check_auth_error(resp.status_code, provider)
-                body = _read_bounded_response(
-                    resp, MAX_API_RESPONSE_BYTES, _response_deadline(selected_timeout)
-                )
+                body = _read_bounded_response(resp, MAX_API_RESPONSE_BYTES, _response_deadline(selected_timeout))
                 buffered = httpx.Response(
                     resp.status_code,
                     headers=resp.headers,
