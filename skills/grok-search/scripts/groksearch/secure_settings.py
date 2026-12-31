@@ -141,9 +141,7 @@ if sys.platform == "win32":  # pragma: no cover - definitions are loaded only on
         info.FileNameLength = len(raw)
         ctypes.memmove(ctypes.byref(info, _FileRenameInfo.FileName.offset), raw, len(raw))
         if not _kernel32.SetFileInformationByHandle(handle, 3, buf, ctypes.sizeof(buf)):
-            raise UnsafeSettingsPathError(
-                f"cannot publish {destination}: WinError {ctypes.get_last_error()}"
-            )
+            raise UnsafeSettingsPathError(f"cannot publish {destination}: WinError {ctypes.get_last_error()}")
 
 
 def _temporary_name() -> str:
@@ -274,9 +272,7 @@ class ProjectSettingsFile:
                 raise UnsafeSettingsPathError(f"cannot safely create {path}: {exc}") from exc
             handle = open_directory()
             if not handle or handle == _INVALID_HANDLE:
-                raise UnsafeSettingsPathError(
-                    f"refusing unsafe settings directory: WinError {ctypes.get_last_error()}"
-                )
+                raise UnsafeSettingsPathError(f"refusing unsafe settings directory: WinError {ctypes.get_last_error()}")
 
         self._settings_dir_handle = handle
         try:
