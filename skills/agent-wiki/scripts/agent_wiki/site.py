@@ -388,13 +388,13 @@ def _safe_url(value: str) -> str | None:
 
 def _safe_image_url(value: str) -> str | None:
     """Allow local image references without permitting remote subresources."""
-    value = _safe_url(value)
-    if value is None:
+    safe_url = _safe_url(value)
+    if safe_url is None:
         return None
-    parsed = urlsplit(value)
-    if parsed.scheme or parsed.netloc or value.startswith(("/", "\\")):
+    parsed = urlsplit(safe_url)
+    if parsed.scheme or parsed.netloc or safe_url.startswith(("/", "\\")):
         return None
-    return value
+    return safe_url
 
 
 class _SafeHTMLParser(HTMLParser):
