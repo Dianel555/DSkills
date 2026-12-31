@@ -981,6 +981,7 @@ class TestGrokStreamingPreference:
 
     @pytest.mark.asyncio
     async def test_response_limit_does_not_trigger_second_request(self, monkeypatch):
+        monkeypatch.setenv("GROK_API_URL", "https://api.example/v1")
         from groksearch.provider import GrokSearchProvider, ResponseLimitError
 
         provider = GrokSearchProvider("https://api.example/v1", "sk-test", "grok-test")
