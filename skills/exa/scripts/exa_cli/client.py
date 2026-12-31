@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import sys
@@ -16,6 +17,37 @@ from tenacity.wait import wait_base, wait_random_exponential
 
 RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 RUN_ID_RE = re.compile(r"^agent_run_[A-Za-z0-9_-]+$")
+# Exa search and agent endpoints return JSON; cap the decoded body at 8 MiB.
+MAX_JSON_RESPONSE_BYTES = 8 * 1024 * 1024
+MAX_RESPONSE_SECONDS = 120.0
+
+
+class ResponseLimitError(ValueError):
+    """A remote response exceeded its byte or total-time budget."""
+
+
+def _reject_oversized_content_length(response: httpx.Response, max_bytes: int) -> None:
+    value = response.headers.get("Content-Length")
+    if value is None:
+        return
+    try:
+        declared_size = int(value)
+    except (TypeError, ValueError):
+        return
+    if declared_size > max_bytes:
+        raise ResponseLimitError(f"response exceeds {max_bytes}-byte limit")
+
+
+async def _read_bounded_body(response: httpx.Response, max_bytes: int) -> bytes:
+    _reject_oversized_content_length(response, max_bytes)
+    body = bytearray()
+    total = 0
+    async for chunk in response.aiter_bytes():
+        total += len(chunk)
+        if total > max_bytes:
+            raise ResponseLimitError(f"response exceeds {max_bytes}-byte limit")
+        body.extend(chunk)
+    return bytes(body)
 
 
 def _is_retryable_exception(exc: BaseException) -> bool:
@@ -142,12 +174,20 @@ class ExaClient:
         upper_method = method.upper()
         if self.debug:
             _debug_log({"event": "request", "method": upper_method, "url": url})
-        if upper_method == "GET":
-            response = await self._client.get(url, headers=self._headers(agent=agent))
-        else:
-            response = await self._client.post(url, headers=self._headers(agent=agent), json=json_body or {})
-        response.raise_for_status()
-        return response.json()
+
+        async def send() -> dict[str, Any]:
+            request_args = {"headers": self._headers(agent=agent)}
+            if upper_method != "GET":
+                request_args["json"] = json_body or {}
+            async with self._client.stream(upper_method, url, **request_args) as response:
+                response.raise_for_status()
+                body = await _read_bounded_body(response, MAX_JSON_RESPONSE_BYTES)
+            return json.loads(body)
+
+        try:
+            return await asyncio.wait_for(send(), timeout=MAX_RESPONSE_SECONDS)
+        except asyncio.TimeoutError as e:
+            raise ResponseLimitError(f"response exceeded {MAX_RESPONSE_SECONDS:g}-second deadline") from e
 
     async def _request_json(
         self,

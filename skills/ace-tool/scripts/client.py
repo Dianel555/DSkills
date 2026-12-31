@@ -83,10 +83,51 @@ _TRUE_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 _EMPTY_OCE_RETRIEVAL = "The following code sections were retrieved:"
 READINESS_TIMEOUT = 180.0
 READINESS_POLL_INTERVAL = 1.0
+# Enhancement and retrieval endpoints return JSON or SSE-sized text, capped at 16 MiB.
+MAX_API_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_RESPONSE_SECONDS = 180.0
 
 
 class IndexReadinessError(ValueError):
     """The server cannot confirm that the requested index is ready."""
+
+
+class ResponseLimitError(ValueError):
+    """A remote response exceeded its byte or total-time budget."""
+
+
+def _reject_oversized_content_length(response: httpx.Response, max_bytes: int) -> None:
+    value = response.headers.get("Content-Length")
+    if value is None:
+        return
+    try:
+        declared_size = int(value)
+    except (TypeError, ValueError):
+        return
+    if declared_size > max_bytes:
+        raise ResponseLimitError(f"response exceeds {max_bytes}-byte limit")
+
+
+def _read_bounded_response(response: httpx.Response, max_bytes: int, deadline_seconds: float) -> bytes:
+    _reject_oversized_content_length(response, max_bytes)
+    deadline = time.monotonic() + deadline_seconds
+    body = bytearray()
+    total = 0
+    for chunk in response.iter_bytes():
+        total += len(chunk)
+        if total > max_bytes:
+            raise ResponseLimitError(f"response exceeds {max_bytes}-byte limit")
+        body.extend(chunk)
+        if time.monotonic() >= deadline:
+            raise ResponseLimitError(f"response exceeded {deadline_seconds:g}-second deadline")
+    return bytes(body)
+
+
+def _response_deadline(timeout: httpx.Timeout) -> float:
+    read_timeout = timeout.read
+    if read_timeout is None:
+        return MAX_RESPONSE_SECONDS
+    return min(float(read_timeout), MAX_RESPONSE_SECONDS)
 
 
 class AceToolClient:
@@ -404,18 +445,13 @@ class AceToolClient:
         blob_names = self._get_blob_names(project_root)
         payload = self._build_old_payload(final_prompt, chat_history, language_guideline, blob_names)
 
-        with httpx.Client(timeout=self.timeout) as client:
-            resp = client.post(
-                build_api_url(self.base_url, "/chat-stream"),
-                headers=self._get_headers(),
-                json=payload,
-            )
-            self._check_auth_error(resp.status_code)
-            resp.raise_for_status()
-            raw_text = self._parse_streaming_response(resp.text)
-            enhanced = self._extract_enhanced_prompt(raw_text)
-            enhanced = self._replace_tool_names(enhanced)
-            return {"enhanced_prompt": enhanced}
+        resp = self._post_bounded(
+            build_api_url(self.base_url, "/chat-stream"), payload, headers=self._get_headers()
+        )
+        raw_text = self._parse_streaming_response(resp.text)
+        enhanced = self._extract_enhanced_prompt(raw_text)
+        enhanced = self._replace_tool_names(enhanced)
+        return {"enhanced_prompt": enhanced}
 
     def _call_old_endpoint_raw(
         self, raw_prompt: str, chat_history: list[dict], project_root: str | None = None
@@ -427,18 +463,13 @@ class AceToolClient:
         blob_names = self._get_blob_names(project_root)
         payload = self._build_old_payload(raw_prompt, chat_history, language_guideline, blob_names)
 
-        with httpx.Client(timeout=self.timeout) as client:
-            resp = client.post(
-                build_api_url(self.base_url, "/chat-stream"),
-                headers=self._get_headers(),
-                json=payload,
-            )
-            self._check_auth_error(resp.status_code)
-            resp.raise_for_status()
-            raw_text = self._parse_streaming_response(resp.text)
-            enhanced = self._extract_enhanced_prompt(raw_text)
-            enhanced = self._replace_tool_names(enhanced)
-            return {"enhanced_prompt": enhanced}
+        resp = self._post_bounded(
+            build_api_url(self.base_url, "/chat-stream"), payload, headers=self._get_headers()
+        )
+        raw_text = self._parse_streaming_response(resp.text)
+        enhanced = self._extract_enhanced_prompt(raw_text)
+        enhanced = self._replace_tool_names(enhanced)
+        return {"enhanced_prompt": enhanced}
 
     def _parse_streaming_response(self, body: str) -> str:
         """Parse streaming response from /chat-stream endpoint."""
@@ -479,11 +510,32 @@ class AceToolClient:
         provider: str = "API",
         timeout: httpx.Timeout | None = None,
     ) -> dict:
-        with httpx.Client(timeout=timeout or self.timeout) as client:
-            resp = client.post(url, headers=headers, json=payload)
-            self._check_auth_error(resp.status_code, provider)
-            resp.raise_for_status()
-            return resp.json()
+        return self._post_bounded(url, payload, headers=headers, provider=provider, timeout=timeout).json()
+
+    def _post_bounded(
+        self,
+        url: str,
+        payload: dict,
+        *,
+        headers: dict,
+        provider: str = "API",
+        timeout: httpx.Timeout | None = None,
+    ) -> httpx.Response:
+        selected_timeout = timeout or self.timeout
+        with httpx.Client(timeout=selected_timeout) as client:
+            with client.stream("POST", url, headers=headers, json=payload) as resp:
+                self._check_auth_error(resp.status_code, provider)
+                body = _read_bounded_response(
+                    resp, MAX_API_RESPONSE_BYTES, _response_deadline(selected_timeout)
+                )
+                buffered = httpx.Response(
+                    resp.status_code,
+                    headers=resp.headers,
+                    content=body,
+                    request=resp.request,
+                )
+            buffered.raise_for_status()
+            return buffered
 
     def _enhanced_prompt_from_text(self, text: str, fallback: str) -> dict:
         enhanced = self._extract_enhanced_prompt(text) if text else fallback

@@ -1,5 +1,6 @@
 """Tests for grok-search CLI: Config + Tavily + commands."""
 
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -913,6 +914,84 @@ class TestGrokStreamingPreference:
         assert result == "fallback"
         execute_stream.assert_awaited_once()
         execute_non_stream.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_stream_rejects_oversized_declared_body_before_iteration(self):
+        from groksearch.provider import MAX_RESPONSE_BYTES, GrokSearchProvider, ResponseLimitError
+
+        class OversizedResponse:
+            headers = {"Content-Length": str(MAX_RESPONSE_BYTES + 1)}
+
+            async def aiter_bytes(self):
+                raise AssertionError("oversized declared body must not be consumed")
+                yield b""
+
+        provider = GrokSearchProvider("https://api.example/v1", "sk-test", "grok-test")
+        with pytest.raises(ResponseLimitError, match="byte limit"):
+            await provider._parse_streaming_response(OversizedResponse())
+
+    @pytest.mark.asyncio
+    async def test_stream_counts_chunked_body_without_length(self, monkeypatch):
+        from groksearch import provider as provider_module
+        from groksearch.provider import GrokSearchProvider, ResponseLimitError
+
+        class ChunkedOversizedResponse:
+            headers = {}
+
+            async def aiter_bytes(self):
+                yield b"1234"
+                yield b"56789"
+
+        monkeypatch.setattr(provider_module, "MAX_RESPONSE_BYTES", 8)
+        provider = GrokSearchProvider("https://api.example/v1", "sk-test", "grok-test")
+        with pytest.raises(ResponseLimitError, match="byte limit"):
+            await provider._parse_streaming_response(ChunkedOversizedResponse())
+
+    @pytest.mark.asyncio
+    async def test_fragmented_sse_preserves_content(self):
+        from groksearch.provider import GrokSearchProvider
+
+        class FragmentedResponse:
+            headers = {}
+
+            async def aiter_bytes(self):
+                yield b'data: {"choices":[{"delta":{"content":"hel'
+                yield b'lo"}}]}\n'
+                yield b"data: [DONE]\n"
+
+        provider = GrokSearchProvider("https://api.example/v1", "sk-test", "grok-test")
+        assert await provider._parse_streaming_response(FragmentedResponse()) == "hello"
+
+    @pytest.mark.asyncio
+    async def test_stream_deadline_stops_trickle_response(self, monkeypatch):
+        from groksearch import provider as provider_module
+        from groksearch.provider import GrokSearchProvider, ResponseLimitError
+
+        class TrickleResponse:
+            headers = {}
+
+            async def aiter_bytes(self):
+                await asyncio.sleep(1)
+                yield b"data: [DONE]\n"
+
+        monkeypatch.setattr(provider_module, "MAX_RESPONSE_SECONDS", 0.001)
+        provider = GrokSearchProvider("https://api.example/v1", "sk-test", "grok-test")
+        with pytest.raises(ResponseLimitError, match="deadline"):
+            await provider._parse_streaming_response(TrickleResponse())
+
+    @pytest.mark.asyncio
+    async def test_response_limit_does_not_trigger_second_request(self, monkeypatch):
+        from groksearch.provider import GrokSearchProvider, ResponseLimitError
+
+        provider = GrokSearchProvider("https://api.example/v1", "sk-test", "grok-test")
+        execute_stream = AsyncMock(side_effect=ResponseLimitError("response exceeds byte limit"))
+        execute_non_stream = AsyncMock(side_effect=AssertionError("policy rejection must not fall back"))
+        monkeypatch.setattr(provider, "_execute_stream", execute_stream)
+        monkeypatch.setattr(provider, "_execute_non_stream", execute_non_stream)
+
+        with pytest.raises(ResponseLimitError, match="byte limit"):
+            await provider.search("example")
+        execute_non_stream.assert_not_awaited()
 
 
 class TestWebFetchViaTavily:

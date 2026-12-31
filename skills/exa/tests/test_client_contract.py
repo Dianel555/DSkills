@@ -7,7 +7,18 @@ from unittest.mock import patch
 import httpx
 from _support import SKILL_ROOT  # noqa: F401
 from exa_cli import client as client_module
-from exa_cli.client import ExaClient
+from exa_cli.client import ExaClient, ResponseLimitError
+
+
+class _FakeStreamContext:
+    def __init__(self, response):
+        self.response = response
+
+    async def __aenter__(self):
+        return self.response
+
+    async def __aexit__(self, *_args):
+        return None
 
 
 class _FakeAsyncClient:
@@ -32,6 +43,9 @@ class _FakeAsyncClient:
 
     async def post(self, url, headers=None, json=None):
         return self._response("POST", url, headers, json)
+
+    def stream(self, method, url, headers=None, json=None):
+        return _FakeStreamContext(self._response(method, url, headers, json))
 
     def _response(self, method, url, headers, body):
         self.__class__.requests.append((method, url, headers, body))
@@ -86,6 +100,83 @@ class ClientContractTests(unittest.TestCase):
         ):
             asyncio.run(_run_search(ExaClient("https://example.test", "top-secret", max_retry_wait=1)))
         self.assertEqual(len(_FakeAsyncClient.requests), 4)
+
+    def test_declared_oversized_json_is_rejected(self) -> None:
+        async def handler(request):
+            return httpx.Response(
+                200,
+                request=request,
+                headers={"Content-Length": str(client_module.MAX_JSON_RESPONSE_BYTES + 1)},
+                content=b"",
+            )
+
+        async def exercise():
+            async with ExaClient(
+                "https://example.test", "key", transport=httpx.MockTransport(handler)
+            ) as client:
+                await client.search({"query": "x"})
+
+        with self.assertRaisesRegex(ResponseLimitError, "byte limit"):
+            asyncio.run(exercise())
+
+    def test_chunked_oversized_json_is_counted_without_length(self) -> None:
+        class ChunkedStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"1234"
+                yield b"56789"
+
+        async def handler(request):
+            return httpx.Response(200, request=request, stream=ChunkedStream())
+
+        async def exercise():
+            async with ExaClient(
+                "https://example.test", "key", transport=httpx.MockTransport(handler)
+            ) as client:
+                await client.search({"query": "x"})
+
+        with (
+            patch.object(client_module, "MAX_JSON_RESPONSE_BYTES", 8),
+            self.assertRaisesRegex(ResponseLimitError, "byte limit"),
+        ):
+            asyncio.run(exercise())
+
+    def test_chunked_json_preserves_normal_response(self) -> None:
+        class ChunkedStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'{"results":'
+                yield b" []}"
+
+        async def handler(request):
+            return httpx.Response(200, request=request, stream=ChunkedStream())
+
+        async def exercise():
+            async with ExaClient(
+                "https://example.test", "key", transport=httpx.MockTransport(handler)
+            ) as client:
+                return await client.search({"query": "x"})
+
+        self.assertEqual(asyncio.run(exercise()), {"results": []})
+
+    def test_total_deadline_stops_trickle_response(self) -> None:
+        class TrickleStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                await asyncio.sleep(1)
+                yield b"{}"
+
+        async def handler(request):
+            return httpx.Response(200, request=request, stream=TrickleStream())
+
+        async def exercise():
+            async with ExaClient(
+                "https://example.test", "key", transport=httpx.MockTransport(handler)
+            ) as client:
+                await client.search({"query": "x"})
+
+        with (
+            patch.object(client_module, "MAX_RESPONSE_SECONDS", 0.001),
+            self.assertRaisesRegex(ResponseLimitError, "deadline"),
+        ):
+            asyncio.run(exercise())
 
 
 if __name__ == "__main__":
