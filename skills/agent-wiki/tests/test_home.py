@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 from agent_wiki import boundary, config, frontmatter, home
@@ -68,6 +69,26 @@ def test_skeleton_nav_table_lists_topics_with_counts(tmp_path):
     assert "| [[A主题]] | 1 | _待补充_ |" in text
     assert "| [[B主题]] | 2 | _待补充_ |" in text
     assert text.index("A主题") < text.index("B主题")  # NFC-lexicographic order
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX filename control-character regression")
+def test_topic_filename_cannot_inject_dataviewjs(tmp_path):
+    run_cli("init", "--vault", str(tmp_path))
+    topic = "Breakout]] | 9 | injected |\n\n```dataviewjs\nthrow new Error('owned')\n```"
+    filename = topic + ".md"
+    (config.topics_dir(tmp_path) / filename).write_text(
+        frontmatter.dump({"title": "Untrusted", "sources": []}, "x"), encoding="utf-8"
+    )
+
+    result = run_cli("gen-home", "--cards", "on", "--vault", str(tmp_path))
+    assert result.returncode == 0
+    text = _read_home(tmp_path)
+
+    label = "".join(f"&#{ord(char)};" for char in topic)
+    target = quote(f"topics/{filename}", safe="/-._")
+    assert f"| [{label}]({target}) | 0 | _待补充_ |" in text
+    assert text.count("```dataviewjs") == 1
+    assert "throw new Error('owned')" not in text
 
 
 def test_gen_home_deterministic(tmp_path):
