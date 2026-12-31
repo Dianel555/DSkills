@@ -111,9 +111,7 @@ class ClientContractTests(unittest.TestCase):
             )
 
         async def exercise():
-            async with ExaClient(
-                "https://example.test", "key", transport=httpx.MockTransport(handler)
-            ) as client:
+            async with ExaClient("https://example.test", "key", transport=httpx.MockTransport(handler)) as client:
                 await client.search({"query": "x"})
 
         with self.assertRaisesRegex(ResponseLimitError, "byte limit"):
@@ -129,9 +127,7 @@ class ClientContractTests(unittest.TestCase):
             return httpx.Response(200, request=request, stream=ChunkedStream())
 
         async def exercise():
-            async with ExaClient(
-                "https://example.test", "key", transport=httpx.MockTransport(handler)
-            ) as client:
+            async with ExaClient("https://example.test", "key", transport=httpx.MockTransport(handler)) as client:
                 await client.search({"query": "x"})
 
         with (
@@ -150,9 +146,7 @@ class ClientContractTests(unittest.TestCase):
             return httpx.Response(200, request=request, stream=ChunkedStream())
 
         async def exercise():
-            async with ExaClient(
-                "https://example.test", "key", transport=httpx.MockTransport(handler)
-            ) as client:
+            async with ExaClient("https://example.test", "key", transport=httpx.MockTransport(handler)) as client:
                 return await client.search({"query": "x"})
 
         self.assertEqual(asyncio.run(exercise()), {"results": []})
@@ -167,9 +161,7 @@ class ClientContractTests(unittest.TestCase):
             return httpx.Response(200, request=request, stream=TrickleStream())
 
         async def exercise():
-            async with ExaClient(
-                "https://example.test", "key", transport=httpx.MockTransport(handler)
-            ) as client:
+            async with ExaClient("https://example.test", "key", transport=httpx.MockTransport(handler)) as client:
                 await client.search({"query": "x"})
 
         with (
