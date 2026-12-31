@@ -3,9 +3,9 @@
 import os
 from unittest.mock import patch
 
+import client as client_module
 import httpx
 import pytest
-import client as client_module
 from client import AceToolClient, ResponseLimitError
 
 
@@ -224,6 +224,8 @@ class TestResponseLimits:
             def iter_bytes():
                 yield b"{}"
 
-        with patch.object(client_module.time, "monotonic", side_effect=[0.0, 2.0]):
-            with pytest.raises(ResponseLimitError, match="deadline"):
-                client_module._read_bounded_response(TrickleResponse(), 1024, 1.0)
+        with (
+            patch.object(client_module.time, "monotonic", side_effect=[0.0, 2.0]),
+            pytest.raises(ResponseLimitError, match="deadline"),
+        ):
+            client_module._read_bounded_response(TrickleResponse(), 1024, 1.0)
