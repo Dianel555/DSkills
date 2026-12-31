@@ -386,6 +386,17 @@ def _safe_url(value: str) -> str | None:
     return value
 
 
+def _safe_image_url(value: str) -> str | None:
+    """Allow local image references without permitting remote subresources."""
+    value = _safe_url(value)
+    if value is None:
+        return None
+    parsed = urlsplit(value)
+    if parsed.scheme or parsed.netloc or value.startswith(("/", "\\")):
+        return None
+    return value
+
+
 class _SafeHTMLParser(HTMLParser):
     """Allowlist rendered HTML; raw author HTML never reaches the browser."""
 
@@ -401,8 +412,12 @@ class _SafeHTMLParser(HTMLParser):
             name = name.lower()
             if name not in allowed or value is None:
                 continue
-            if name in {"href", "src"}:
+            if name == "href":
                 value = _safe_url(value)
+                if value is None:
+                    continue
+            elif name == "src":
+                value = _safe_image_url(value)
                 if value is None:
                     continue
             elif name in {"width", "height", "colspan", "rowspan"}:

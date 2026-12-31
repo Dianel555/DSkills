@@ -29,5 +29,5 @@ Three palettes via a `data-theme` attribute — `shan-shui` (宣纸 light, defau
 - Clean topic-named filenames: `sanitize(stem).html` with no hash suffix (CJK preserved); collisions are disambiguated with numeric suffixes (`-2`, `-3`, …) in NFC key order
 - Automatic pruning: each `gen-site` run removes orphaned HTML files (from renamed/deleted topics or old naming schemes), keeping only current output
 - Atomic writes, **write-only under `wiki/site/`** — never modifies sources, topics, `.base`, or `.canvas`; `index.html` is written last so `site_stale` stays correct
-- Markdown output is passed through a small HTML element/attribute allowlist; only relative, `http`, `https`, and `mailto` URLs survive. Imported note HTML is rendered as data, not executable markup; degraded mode remains fully escaped.
+- Markdown output is passed through a small HTML element/attribute allowlist. Anchor destinations may be relative, `http`, `https`, or `mailto`; image sources must be relative local paths, so remote `src` values are removed before they can trigger subresource requests. Imported note HTML is rendered as data, not executable markup; degraded mode remains fully escaped.
 - Topics that fail to decode/parse are skipped and reported in the result's `errors` list
