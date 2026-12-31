@@ -43,6 +43,9 @@ class Config:
             json.dump(config_data, f, ensure_ascii=False, indent=2)
 
     def set_overrides(self, api_url: str | None, api_key: str | None):
+        if api_url is not None and not api_key:
+            raise ValueError("api_key must be provided when api_url is overridden")
+
         self._override_url = api_url
         self._override_key = api_key
 

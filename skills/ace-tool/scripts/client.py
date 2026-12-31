@@ -99,9 +99,12 @@ class AceToolClient:
         endpoint: str | None = None,
         reasoning_effort: str | None = None,
     ):
+        if base_url and not token:
+            raise ValueError("token must be provided when base_url is overridden")
+
         # Determine auth source priority: constructor params > session auth
         if base_url is not None or token is not None:
-            # Constructor params provided (full or partial override)
+            # Token-only overrides retain the configured URL; URL overrides are paired above.
             self.auth_source = "constructor"
             loaded_base_url, loaded_token, _ = load_session_auth()
             self.base_url = (base_url if base_url is not None else loaded_base_url or "").rstrip("/")

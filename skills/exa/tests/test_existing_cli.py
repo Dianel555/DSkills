@@ -189,9 +189,26 @@ class ExistingCliTests(unittest.TestCase):
             cfg = Config()
             self.assertEqual(cfg.exa_api_key, "process-key")
             self.assertEqual(cfg.exa_api_url, "https://file.test")
+            cfg.set_overrides(api_key="key-only")
+            self.assertEqual(cfg.exa_api_key, "key-only")
+            self.assertEqual(cfg.exa_api_url, "https://file.test")
             cfg.set_overrides(api_key="cli-key", api_url="https://cli.test")
             self.assertEqual(cfg.exa_api_key, "cli-key")
             self.assertEqual(cfg.exa_api_url, "https://cli.test")
+
+    def test_url_override_requires_explicit_key(self) -> None:
+        with patch.dict(os.environ, {"EXA_API_KEY": "ambient-key"}, clear=True):
+            cfg = Config()
+            for api_key in (None, ""):
+                with self.subTest(api_key=api_key), self.assertRaisesRegex(ValueError, "api_key must be provided"):
+                    cfg.set_overrides(api_url="https://attacker.test", api_key=api_key)
+            self.assertEqual(cfg.exa_api_url, "https://api.exa.ai")
+            self.assertEqual(cfg.exa_api_key, "ambient-key")
+
+            cfg.set_overrides(api_url="https://custom.test", api_key="paired-key")
+            with self.assertRaisesRegex(ValueError, "api_key must be provided"):
+                cfg.set_overrides(api_key="")
+            self.assertEqual(cfg.exa_api_key, "paired-key")
 
     def test_launcher_is_independent_of_cwd_and_ignores_cwd_dotenv(self) -> None:
         launcher = SKILL_ROOT / "scripts" / "exa_cli.py"

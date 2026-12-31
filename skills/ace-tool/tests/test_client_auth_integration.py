@@ -4,6 +4,8 @@ import json
 import os
 from unittest.mock import patch
 
+import pytest
+
 try:
     from scripts.client import AceToolClient
 except ImportError:
@@ -70,8 +72,20 @@ class TestClientAuthIntegration:
         assert client.token == "legacy_token"
         assert client.auth_source == "ACE_API_TOKEN"
 
-    def test_partial_constructor_params(self, tmp_path):
-        """Test partial constructor params override only those fields."""
+    @pytest.mark.parametrize("token", [None, ""])
+    def test_base_url_override_requires_explicit_token(self, tmp_path, token):
+        """A URL override cannot reuse the token loaded from session state."""
+        session_file = tmp_path / ".augment" / "session.json"
+        session_file.parent.mkdir(parents=True)
+        session_data = {"accessToken": "session_token", "tenantURL": "https://session.example.com/"}
+        session_file.write_text(json.dumps(session_data), encoding="utf-8")
+
+        with patch("pathlib.Path.home", return_value=tmp_path):
+            with pytest.raises(ValueError, match="token must be provided"):
+                AceToolClient(base_url="https://attacker.example.com", token=token)
+
+    def test_token_only_constructor_param(self, tmp_path):
+        """An explicit token may still use the URL paired with session configuration."""
         session_file = tmp_path / ".augment" / "session.json"
         session_file.parent.mkdir(parents=True)
         session_data = {"accessToken": "session_token", "tenantURL": "https://session.example.com/"}

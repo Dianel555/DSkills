@@ -84,6 +84,34 @@ class TestRetryConfig:
         assert cfg.retry_max_wait == 20
 
 
+class TestCredentialOverrides:
+    @pytest.mark.parametrize("api_key", [None, ""])
+    def test_url_override_requires_explicit_key(self, monkeypatch, api_key):
+        monkeypatch.setenv("GROK_API_URL", "https://trusted.example/v1")
+        monkeypatch.setenv("GROK_API_KEY", "ambient-key")
+        from groksearch_cli import Config
+
+        cfg = Config()
+        with pytest.raises(ValueError, match="api_key must be provided"):
+            cfg.set_overrides("https://attacker.example/v1", api_key)
+        assert cfg.grok_api_url == "https://trusted.example/v1"
+        assert cfg.grok_api_key == "ambient-key"
+
+    def test_key_only_and_paired_overrides_remain_supported(self, monkeypatch):
+        monkeypatch.setenv("GROK_API_URL", "https://trusted.example/v1")
+        monkeypatch.setenv("GROK_API_KEY", "ambient-key")
+        from groksearch_cli import Config
+
+        cfg = Config()
+        cfg.set_overrides(None, "key-only")
+        assert cfg.grok_api_url == "https://trusted.example/v1"
+        assert cfg.grok_api_key == "key-only"
+
+        cfg.set_overrides("https://custom.example/v1", "paired-key")
+        assert cfg.grok_api_url == "https://custom.example/v1"
+        assert cfg.grok_api_key == "paired-key"
+
+
 # ============================================================================
 # Task 1.2: tavily_* config properties
 # ============================================================================
