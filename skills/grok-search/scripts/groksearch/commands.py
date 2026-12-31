@@ -9,6 +9,7 @@ import httpx
 from .config import config
 from .formatting import merge_search_results
 from .provider import GrokSearchProvider
+from .secure_settings import ProjectSettingsFile, UnsafeSettingsPathError
 from .tavily import (
     _call_tavily_crawl,
     _call_tavily_extract,
@@ -226,34 +227,33 @@ async def cmd_toggle_builtin_tools(args):
     settings_path = root / ".claude" / "settings.json"
     tools = ["WebFetch", "WebSearch"]
 
-    if settings_path.exists():
-        with open(settings_path, encoding="utf-8") as f:
-            settings = json.load(f)
-    else:
-        settings = {"permissions": {"deny": []}}
+    try:
+        with ProjectSettingsFile(root) as settings_file:
+            exists, settings = settings_file.load()
+            if not exists:
+                settings = {"permissions": {"deny": []}}
 
-    deny = settings.setdefault("permissions", {}).setdefault("deny", [])
-    blocked = all(t in deny for t in tools)
+            deny = settings.setdefault("permissions", {}).setdefault("deny", [])
+            blocked = all(t in deny for t in tools)
 
-    action = args.action.lower()
-    if action in ["on", "enable"]:
-        for t in tools:
-            if t not in deny:
-                deny.append(t)
-        settings_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(settings_path, "w", encoding="utf-8") as f:
-            json.dump(settings, f, ensure_ascii=False, indent=2)
-        msg = "Built-in tools disabled"
-        blocked = True
-    elif action in ["off", "disable"]:
-        deny[:] = [t for t in deny if t not in tools]
-        settings_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(settings_path, "w", encoding="utf-8") as f:
-            json.dump(settings, f, ensure_ascii=False, indent=2)
-        msg = "Built-in tools enabled"
-        blocked = False
-    else:
-        msg = f"Built-in tools currently {'disabled' if blocked else 'enabled'}"
+            action = args.action.lower()
+            if action in ["on", "enable"]:
+                for t in tools:
+                    if t not in deny:
+                        deny.append(t)
+                settings_file.write(settings)
+                msg = "Built-in tools disabled"
+                blocked = True
+            elif action in ["off", "disable"]:
+                deny[:] = [t for t in deny if t not in tools]
+                settings_file.write(settings)
+                msg = "Built-in tools enabled"
+                blocked = False
+            else:
+                msg = f"Built-in tools currently {'disabled' if blocked else 'enabled'}"
+    except UnsafeSettingsPathError as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        sys.exit(1)
 
     print(
         json.dumps(
