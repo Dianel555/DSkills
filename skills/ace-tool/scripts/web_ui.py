@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 
 _SESSIONS: dict = {}
 _RESULT_QUEUE: queue.Queue | None = None
+MAX_REQUEST_BODY_BYTES = 1024 * 1024
+REQUEST_READ_TIMEOUT_SECONDS = 5.0
 
 HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="zh-CN">
@@ -105,6 +107,7 @@ button:focus-visible{outline:2px solid #333;outline-offset:2px}
 <script>
 const urlParams=new URLSearchParams(window.location.search);
 const sessionId=urlParams.get('session');
+function apiUrl(path){return path+'?session='+encodeURIComponent(sessionId)}
 const promptText=document.getElementById('promptText');
 const charCount=document.getElementById('charCount');
 const loading=document.getElementById('loading');
@@ -129,7 +132,7 @@ document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Ente
 
 if(!sessionId){loading.style.display='none';mainContent.style.display='block';showStatus('Error: No session ID','error')}
 else{loading.classList.add('active');
-fetch('/api/session?session='+encodeURIComponent(sessionId)).then(r=>r.json()).then(data=>{
+fetch(apiUrl('/api/session')).then(r=>r.json()).then(data=>{
 if(data.error)throw new Error(data.error);
 promptText.value=data.enhancedPrompt;updateCharCount();
 loading.classList.remove('active');mainContent.style.display='block';promptText.focus();
@@ -139,7 +142,7 @@ if(data.createdAt&&data.timeoutMs)startCountdown(data.createdAt,data.timeoutMs);
 function regenerate(){
 const btn=document.getElementById('regenerateBtn'),refineBtn=document.getElementById('refineBtn'),sendBtn=document.getElementById('sendBtn');
 btn.disabled=refineBtn.disabled=sendBtn.disabled=true;btn.innerHTML='<div class="spinner" style="width:16px;height:16px;border-width:2px;margin:0"></div> Regenerating...';
-fetch('/api/regenerate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionId})})
+fetch(apiUrl('/api/regenerate'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionId})})
 .then(r=>r.json()).then(data=>{if(data.error)throw new Error(data.error);promptText.value=data.enhancedPrompt;updateCharCount();showStatus('Regenerated!','success');btn.disabled=refineBtn.disabled=sendBtn.disabled=false;btn.innerHTML='Regenerate'})
 .catch(err=>{showStatus('Failed: '+err.message,'error');btn.disabled=refineBtn.disabled=sendBtn.disabled=false;btn.innerHTML='Regenerate'})}
 
@@ -147,7 +150,7 @@ function refine(){
 const content=promptText.value.trim();if(!content){showStatus('Please enter content','error');return}
 const btn=document.getElementById('refineBtn'),regenerateBtn=document.getElementById('regenerateBtn'),sendBtn=document.getElementById('sendBtn');
 btn.disabled=regenerateBtn.disabled=sendBtn.disabled=true;btn.innerHTML='<div class="spinner" style="width:16px;height:16px;border-width:2px;margin:0"></div> Refining...';
-fetch('/api/refine',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionId,currentPrompt:content})})
+fetch(apiUrl('/api/refine'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionId,currentPrompt:content})})
 .then(r=>r.json()).then(data=>{if(data.error)throw new Error(data.error);promptText.value=data.enhancedPrompt;updateCharCount();showStatus('Refined!','success');btn.disabled=regenerateBtn.disabled=sendBtn.disabled=false;btn.innerHTML='Refine'})
 .catch(err=>{showStatus('Failed: '+err.message,'error');btn.disabled=regenerateBtn.disabled=sendBtn.disabled=false;btn.innerHTML='Refine'})}
 
@@ -155,17 +158,17 @@ function sendPrompt(){
 const content=promptText.value.trim();if(!content){showStatus('Please enter content','error');return}
 const btn=document.getElementById('sendBtn'),regenerateBtn=document.getElementById('regenerateBtn'),refineBtn=document.getElementById('refineBtn');
 btn.disabled=regenerateBtn.disabled=refineBtn.disabled=true;btn.innerHTML='<div class="spinner" style="width:16px;height:16px;border-width:2px;margin:0"></div> Sending...';
-fetch('/api/submit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionId,content,action:'send'})})
+fetch(apiUrl('/api/submit'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionId,content,action:'send'})})
 .then(r=>r.json()).then(data=>{if(data.error)throw new Error(data.error);showStatus('Sent! Closing...','success');setTimeout(()=>window.close(),1500)})
 .catch(err=>{showStatus('Failed: '+err.message,'error');btn.disabled=regenerateBtn.disabled=refineBtn.disabled=false;btn.innerHTML='Send Enhanced'})}
 
 function useOriginal(){if(confirm('Use original prompt?')){
-fetch('/api/submit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionId,content:'',action:'use_original'})})
+fetch(apiUrl('/api/submit'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionId,content:'',action:'use_original'})})
 .then(r=>r.json()).then(data=>{if(data.error)throw new Error(data.error);showStatus('Using original...','success');setTimeout(()=>window.close(),1000)})
 .catch(err=>showStatus('Failed: '+err.message,'error'))}}
 
 function endConversation(){if(confirm('Cancel enhancement?')){
-fetch('/api/submit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionId,content:'',action:'cancel'})})
+fetch(apiUrl('/api/submit'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionId,content:'',action:'cancel'})})
 .then(r=>r.json()).then(data=>{if(data.error)throw new Error(data.error);showStatus('Cancelled','success');setTimeout(()=>window.close(),1000)})
 .catch(err=>showStatus('Failed: '+err.message,'error'))}}
 
@@ -175,19 +178,83 @@ function showStatus(msg,type){const s=document.getElementById('status');s.textCo
 </html>"""
 
 
+class BoundedHTTPServer(HTTPServer):
+    """HTTP server that bounds time spent reading each accepted connection."""
+
+    def get_request(self):
+        request, client_address = super().get_request()
+        request.settimeout(REQUEST_READ_TIMEOUT_SECONDS)
+        return request, client_address
+
+
 class EnhanceRequestHandler(BaseHTTPRequestHandler):
     client: "AceToolClient" = None
     original_prompt: str = ""
     conversation_history: str = ""
+    _POST_HANDLERS = {
+        "/api/submit": "_handle_submit",
+        "/api/regenerate": "_handle_regenerate",
+        "/api/refine": "_handle_refine",
+    }
 
     def log_message(self, fmt, *args):
         pass
 
+    def setup(self):
+        super().setup()
+        self._read_deadline_lock = threading.Lock()
+        self._read_deadline_timer = None
+        self._read_deadline_token = None
+
     def handle(self):
-        with contextlib.suppress(ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+        try:
             super().handle()
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, TimeoutError):
+            self.close_connection = True
+        finally:
+            self._cancel_read_deadline()
+
+    def handle_one_request(self):
+        self._arm_read_deadline()
+        try:
+            super().handle_one_request()
+        finally:
+            self._cancel_read_deadline()
+
+    def _arm_read_deadline(self):
+        self._cancel_read_deadline()
+        token = object()
+        timer = threading.Timer(
+            REQUEST_READ_TIMEOUT_SECONDS,
+            self._expire_read_deadline,
+            args=(token,),
+        )
+        timer.daemon = True
+        with self._read_deadline_lock:
+            self._read_deadline_token = token
+            self._read_deadline_timer = timer
+        timer.start()
+
+    def _cancel_read_deadline(self):
+        with self._read_deadline_lock:
+            timer = self._read_deadline_timer
+            self._read_deadline_token = None
+            self._read_deadline_timer = None
+        if timer is not None:
+            timer.cancel()
+
+    def _expire_read_deadline(self, token):
+        with self._read_deadline_lock:
+            if self._read_deadline_token is not token:
+                return
+            self._read_deadline_token = None
+            self._read_deadline_timer = None
+            self.close_connection = True
+        with contextlib.suppress(OSError):
+            self.connection.shutdown(socket.SHUT_RDWR)
 
     def do_GET(self):
+        self._cancel_read_deadline()
         parsed = urlparse(self.path)
         if parsed.path == "/enhance":
             self.send_response(200)
@@ -200,18 +267,90 @@ class EnhanceRequestHandler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
+        self._cancel_read_deadline()
         parsed = urlparse(self.path)
-        length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(length).decode("utf-8")
-
-        if parsed.path == "/api/submit":
-            self._handle_submit(body)
-        elif parsed.path == "/api/regenerate":
-            self._handle_regenerate(body)
-        elif parsed.path == "/api/refine":
-            self._handle_refine(body)
-        else:
+        handler_name = self._POST_HANDLERS.get(parsed.path)
+        if handler_name is None:
+            self.close_connection = True
             self.send_error(404)
+            return
+
+        content_types = self.headers.get_all("Content-Type", [])
+        if len(content_types) != 1 or self.headers.get_content_type() != "application/json":
+            self._reject_before_body({"error": "Content-Type must be application/json"}, 415)
+            return
+
+        session_ids = parse_qs(parsed.query, keep_blank_values=True).get("session", [])
+        if len(session_ids) != 1 or session_ids[0] not in _SESSIONS:
+            self._reject_before_body({"error": "Session not found"}, 404)
+            return
+        session_id = session_ids[0]
+
+        data = self._read_json_body()
+        if data is None:
+            return
+        if data.get("sessionId") != session_id:
+            self._send_json({"error": "Session not found"}, 404)
+            return
+
+        getattr(self, handler_name)(data)
+
+    def _reject_before_body(self, data: dict, status: int):
+        self.close_connection = True
+        self._send_json(data, status)
+
+    def _read_json_body(self) -> dict | None:
+        if self.headers.get("Transfer-Encoding") is not None:
+            self._reject_before_body({"error": "Transfer-Encoding is not supported"}, 400)
+            return None
+
+        content_lengths = self.headers.get_all("Content-Length", [])
+        if not content_lengths:
+            self._reject_before_body({"error": "Content-Length is required"}, 411)
+            return None
+        if len(content_lengths) != 1:
+            self._reject_before_body({"error": "Invalid Content-Length"}, 400)
+            return None
+
+        length_text = content_lengths[0]
+        if not length_text.isascii() or not length_text.isdigit():
+            self._reject_before_body({"error": "Invalid Content-Length"}, 400)
+            return None
+
+        normalized_length = length_text.lstrip("0") or "0"
+        maximum_length = str(MAX_REQUEST_BODY_BYTES)
+        if len(normalized_length) > len(maximum_length) or (
+            len(normalized_length) == len(maximum_length) and normalized_length > maximum_length
+        ):
+            self._reject_before_body({"error": "Request body too large"}, 413)
+            return None
+
+        length = int(normalized_length)
+        if length == 0:
+            self._reject_before_body({"error": "Request body is required"}, 400)
+            return None
+
+        self._arm_read_deadline()
+        try:
+            raw_body = self.rfile.read(length)
+        except OSError:
+            self.close_connection = True
+            return None
+        finally:
+            self._cancel_read_deadline()
+        if len(raw_body) != length:
+            self._reject_before_body({"error": "Incomplete request body"}, 400)
+            return None
+
+        try:
+            data = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json({"error": "Invalid JSON"}, 400)
+            return None
+        if not isinstance(data, dict):
+            self._send_json({"error": "JSON body must be an object"}, 400)
+            return None
+        return data
 
     def _send_json(self, data: dict, status: int = 200):
         self.send_response(status)
@@ -236,13 +375,7 @@ class EnhanceRequestHandler(BaseHTTPRequestHandler):
             }
         )
 
-    def _handle_submit(self, body: str):
-        try:
-            data = json.loads(body)
-        except json.JSONDecodeError:
-            self._send_json({"error": "Invalid JSON"}, 400)
-            return
-
+    def _handle_submit(self, data: dict):
         session_id = data.get("sessionId")
         action = data.get("action", "send")
         content = data.get("content", "")
@@ -270,14 +403,8 @@ class EnhanceRequestHandler(BaseHTTPRequestHandler):
 
         self._send_json({"success": True})
 
-    def _handle_regenerate(self, body: str):
+    def _handle_regenerate(self, data: dict):
         """Regenerate: discard current and generate new enhancement from original prompt."""
-        try:
-            data = json.loads(body)
-        except json.JSONDecodeError:
-            self._send_json({"error": "Invalid JSON"}, 400)
-            return
-
         session_id = data.get("sessionId")
         if not session_id or session_id not in _SESSIONS:
             self._send_json({"error": "Session not found"}, 404)
@@ -303,14 +430,8 @@ class EnhanceRequestHandler(BaseHTTPRequestHandler):
         except Exception as e:
             self._send_json({"error": str(e)}, 500)
 
-    def _handle_refine(self, body: str):
+    def _handle_refine(self, data: dict):
         """Refine: iteratively improve current version while preserving user edits."""
-        try:
-            data = json.loads(body)
-        except json.JSONDecodeError:
-            self._send_json({"error": "Invalid JSON"}, 400)
-            return
-
         session_id = data.get("sessionId")
         current_prompt = data.get("currentPrompt", "")
 
@@ -393,7 +514,7 @@ def run_interactive_enhance(
         except OSError:
             continue
 
-    server = HTTPServer(("127.0.0.1", port), EnhanceRequestHandler)
+    server = BoundedHTTPServer(("127.0.0.1", port), EnhanceRequestHandler)
     server.timeout = 0.5
 
     shutdown_flag = threading.Event()
