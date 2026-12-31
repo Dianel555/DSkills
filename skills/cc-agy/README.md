@@ -73,8 +73,9 @@ python scripts/agy_bridge.py --cd "/project" --PROMPT "Same code" --model opus
 | `--cd` | Yes | Workspace root (agy cwd + `--add-dir`) |
 | `--model` | No | Model alias or canonical string; omit for settings default |
 | `--SESSION_ID` | No | Resume a conversation by UUID (maps to `--conversation`) |
-| `--sandbox` | No | Run in agy sandbox mode |
-| `--no-skip-permissions` | No | Do NOT pass `--dangerously-skip-permissions` (WARNING: hangs print mode) |
+| `--unsafe-unrestricted` | No | Disable the sandbox and auto-approve every tool call; only for an explicitly trusted workspace |
+| `--sandbox` | No | Deprecated compatibility flag; sandbox mode is now the default |
+| `--no-skip-permissions` | No | Deprecated compatibility flag; permission checks are now the default |
 | `--print-timeout` | No | agy `--print-timeout` (e.g. `5m`, `10m`); default `10m` |
 | `--return-all-messages` | No | Include reasoning + all `type=15` steps |
 
@@ -112,7 +113,9 @@ Upstream failures are often transient (geo/egress-IP rejection, model capacity e
 
 ## Security Note
 
-By default the bridge passes `--dangerously-skip-permissions` to agy. This is **mandatory for non-interactive `--print` mode**: agy's default `toolPermission` is `request-review`, which blocks waiting for a human to approve tool calls, and `--print` captures no TTY — so the process hangs until timeout. With `--dangerously-skip-permissions`, agy auto-approves all tool calls. The bridge always runs under a hard outer timeout (`--print-timeout` + 60s) so a hung agy cannot block indefinitely. Only use `--no-skip-permissions` in a context where interactive permission prompts can be serviced.
+By default the bridge passes `--sandbox` and keeps agy's `request-review` tool permission. Because non-interactive `--print` mode has no TTY, a run that requests an unapproved tool can wait until the bridge's hard outer timeout (`--print-timeout` + 60s). This fail-closed default prevents lower-trust workspace content from receiving automatically approved host tool access.
+
+`--unsafe-unrestricted` restores the previous unattended behavior by omitting `--sandbox` and passing `--dangerously-skip-permissions`, which auto-approves every tool call. Use it only after explicitly trusting the workspace and accepting that its content can influence tools running with the invoking user's authority. `--sandbox` and `--no-skip-permissions` remain accepted as deprecated compatibility flags for callers that already selected the safe behavior.
 
 ## Known Limitations
 
