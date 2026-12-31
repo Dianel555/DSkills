@@ -9,14 +9,13 @@ from io import BytesIO
 from unittest.mock import Mock
 
 import pytest
-
 import web_ui
 from web_ui import (
-    BoundedHTTPServer,
-    EnhanceRequestHandler,
     HTML_TEMPLATE,
     MAX_REQUEST_BODY_BYTES,
     REQUEST_READ_TIMEOUT_SECONDS,
+    BoundedHTTPServer,
+    EnhanceRequestHandler,
 )
 
 
