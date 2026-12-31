@@ -324,12 +324,8 @@ def run_agy_print(cmd: list[str], cwd: str, timeout_s: int) -> tuple[int, str, s
 
 def build_agy_cmd(agy_path: str, args) -> list[str]:
     unsafe_unrestricted = bool(getattr(args, "unsafe_unrestricted", False))
-    if unsafe_unrestricted and (
-        getattr(args, "sandbox", False) or getattr(args, "no_skip_permissions", False)
-    ):
-        raise ValueError(
-            "--unsafe-unrestricted cannot be combined with --sandbox or --no-skip-permissions"
-        )
+    if unsafe_unrestricted and (getattr(args, "sandbox", False) or getattr(args, "no_skip_permissions", False)):
+        raise ValueError("--unsafe-unrestricted cannot be combined with --sandbox or --no-skip-permissions")
 
     cmd = [
         agy_path,
@@ -557,8 +553,7 @@ def main() -> None:
     parser.add_argument(
         "--unsafe-unrestricted",
         action="store_true",
-        help="Disable the agy sandbox and auto-approve every tool call. "
-        "Use only for an explicitly trusted workspace.",
+        help="Disable the agy sandbox and auto-approve every tool call. Use only for an explicitly trusted workspace.",
     )
     parser.add_argument(
         "--sandbox",
@@ -598,9 +593,7 @@ def main() -> None:
     if not args.PROMPT or not args.cd:
         parser.error("the following arguments are required: --PROMPT, --cd")
     if args.unsafe_unrestricted and (args.sandbox or args.no_skip_permissions):
-        parser.error(
-            "--unsafe-unrestricted cannot be combined with --sandbox or --no-skip-permissions"
-        )
+        parser.error("--unsafe-unrestricted cannot be combined with --sandbox or --no-skip-permissions")
     cmd_run(args)
 
 
