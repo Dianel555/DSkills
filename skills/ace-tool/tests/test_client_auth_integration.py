@@ -80,9 +80,11 @@ class TestClientAuthIntegration:
         session_data = {"accessToken": "session_token", "tenantURL": "https://session.example.com/"}
         session_file.write_text(json.dumps(session_data), encoding="utf-8")
 
-        with patch("pathlib.Path.home", return_value=tmp_path):
-            with pytest.raises(ValueError, match="token must be provided"):
-                AceToolClient(base_url="https://attacker.example.com", token=token)
+        with (
+            patch("pathlib.Path.home", return_value=tmp_path),
+            pytest.raises(ValueError, match="token must be provided"),
+        ):
+            AceToolClient(base_url="https://attacker.example.com", token=token)
 
     def test_token_only_constructor_param(self, tmp_path):
         """An explicit token may still use the URL paired with session configuration."""
