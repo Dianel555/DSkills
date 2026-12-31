@@ -186,7 +186,7 @@ class ExaClient:
 
         try:
             return await asyncio.wait_for(send(), timeout=MAX_RESPONSE_SECONDS)
-        except asyncio.TimeoutError as e:
+        except TimeoutError as e:
             raise ResponseLimitError(f"response exceeded {MAX_RESPONSE_SECONDS:g}-second deadline") from e
 
     async def _request_json(
