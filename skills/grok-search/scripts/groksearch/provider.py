@@ -8,7 +8,6 @@ from .config import config
 from .http import get_http_client, retry_attempts
 from .prompts import FETCH_PROMPT, SEARCH_PROMPT
 
-
 # Search and fetch responses are text-sized; keep both streaming and fallback
 # paths within the same documented aggregate byte and elapsed-time budgets.
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -70,7 +69,7 @@ async def _iter_bounded_lines(response, max_bytes: int):
 async def _within_response_deadline(awaitable, deadline_seconds: float):
     try:
         return await asyncio.wait_for(awaitable, timeout=deadline_seconds)
-    except asyncio.TimeoutError as e:
+    except TimeoutError as e:
         raise ResponseLimitError(f"response exceeded {deadline_seconds:g}-second deadline") from e
 
 
