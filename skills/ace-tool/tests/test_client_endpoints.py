@@ -168,9 +168,7 @@ class TestResponseLimits:
         _use_mock_transport(monkeypatch, handler)
         client = AceToolClient(base_url="https://example.invalid", token="dummy")
         with pytest.raises(ResponseLimitError, match="byte limit"):
-            client._post_json(
-                "https://example.invalid/prompt", {}, headers=client._get_headers()
-            )
+            client._post_json("https://example.invalid/prompt", {}, headers=client._get_headers())
 
     def test_chunked_oversized_json_is_counted_without_length(self):
         class ChunkedResponse:
@@ -195,9 +193,7 @@ class TestResponseLimits:
 
         _use_mock_transport(monkeypatch, handler)
         client = AceToolClient(base_url="https://example.invalid", token="dummy")
-        result = client._post_json(
-            "https://example.invalid/prompt", {}, headers=client._get_headers()
-        )
+        result = client._post_json("https://example.invalid/prompt", {}, headers=client._get_headers())
         assert result == {"text": "enhanced"}
 
     def test_bounded_legacy_sse_preserves_enhanced_text(self, monkeypatch):
@@ -211,9 +207,7 @@ class TestResponseLimits:
 
         _use_mock_transport(monkeypatch, handler)
         client = AceToolClient(base_url="https://example.invalid", token="dummy")
-        response = client._post_bounded(
-            "https://example.invalid/chat-stream", {}, headers=client._get_headers()
-        )
+        response = client._post_bounded("https://example.invalid/chat-stream", {}, headers=client._get_headers())
         assert client._parse_streaming_response(response.text) == "enhanced prompt"
 
     def test_total_deadline_stops_trickle_response(self):
