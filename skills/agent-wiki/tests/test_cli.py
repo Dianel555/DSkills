@@ -118,6 +118,47 @@ def test_cleanup_archives_orphaned_topic_and_updates_cache(tmp_path):
     assert second["archived"] == 0
 
 
+def test_cleanup_rejects_cached_topic_without_source_relationship(tmp_path):
+    (tmp_path / "a.md").write_text("a", encoding="utf-8")
+    run_cli("init", "--vault", str(tmp_path))
+    topic = tmp_path / "wiki" / "topics" / "Unrelated.md"
+    topic.write_text(frontmatter.dump({"title": "Unrelated", "sources": []}, "authored body\n"), encoding="utf-8")
+    original = topic.read_bytes()
+    run_cli("cache-put", "a.md", "--topics", "Unrelated.md", "--vault", str(tmp_path))
+    (tmp_path / "a.md").unlink()
+
+    result = run_cli("cleanup", "--vault", str(tmp_path))
+    payload = json.loads(result.stdout)
+
+    assert result.returncode == 0, result.stderr
+    assert payload == {
+        "removed": 0,
+        "archived": 0,
+        "details": [],
+        "errors": [{"path": "Unrelated.md", "error": "source_topic_conflict"}],
+    }
+    assert topic.read_bytes() == original
+    cached = json.loads(run_cli("cache-get", "a.md", "--vault", str(tmp_path)).stdout)
+    assert cached["path"] == "a.md"
+    assert cached["derived_topics"] == ["Unrelated.md"]
+
+
+def test_cleanup_processes_duplicate_cached_topic_once(tmp_path):
+    (tmp_path / "a.md").write_text("a", encoding="utf-8")
+    run_cli("init", "--vault", str(tmp_path))
+    topic = tmp_path / "wiki" / "topics" / "Shared.md"
+    topic.write_text(frontmatter.dump({"title": "Shared", "sources": ["a.md", "b.md"]}, "body\n"), encoding="utf-8")
+    run_cli("cache-put", "a.md", "--topics", "Shared.md,Shared.md", "--vault", str(tmp_path))
+    (tmp_path / "a.md").unlink()
+
+    payload = json.loads(run_cli("cleanup", "--vault", str(tmp_path)).stdout)
+
+    assert payload["removed"] == 1
+    assert payload["archived"] == 0
+    assert payload["details"] == [{"action": "removed_source", "path": "Shared.md", "source": "a.md"}]
+    assert frontmatter.parse(topic.read_text(encoding="utf-8"))[0]["sources"] == ["b.md"]
+
+
 def test_status_reports_health(tmp_path):
     run_cli("init", "--vault", str(tmp_path))
     topic = tmp_path / "wiki" / "topics" / "orphan.md"
