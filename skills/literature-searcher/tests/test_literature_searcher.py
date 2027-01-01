@@ -17,6 +17,7 @@ sys.path.insert(0, str(SKILL_DIR))
 
 from literature_searcher import Paper, _load_dotenv
 from literature_searcher.classifier import PaperClassifier
+from literature_searcher.downloader import Downloader, _publish_pdf
 from literature_searcher.insight import analyze_coverage, find_gaps, load_papers
 from literature_searcher.monitor import OnlineTranslator, run_monitor
 from literature_searcher.openalex_searcher import OpenAlexSearcher
@@ -38,7 +39,78 @@ class JsonResponse:
         return json.dumps(self.payload).encode("utf-8")
 
 
+class PdfResponse:
+    def __init__(self, payload: bytes) -> None:
+        self.payload = payload
+        self.offset = 0
+        self.headers = {"Content-Type": "application/pdf"}
+
+    def __enter__(self) -> "PdfResponse":
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> bool:
+        return False
+
+    def read(self, size: int = -1) -> bytes:
+        if size < 0:
+            size = len(self.payload) - self.offset
+        chunk = self.payload[self.offset : self.offset + size]
+        self.offset += len(chunk)
+        return chunk
+
+
 class LiteratureSearcherTests(unittest.TestCase):
+    def test_pdf_publication_does_not_follow_dangling_symlink(self) -> None:
+        payload = b"%PDF" + (b"x" * 1000)
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            outdir = root / "downloads"
+            outdir.mkdir()
+            outside = root / "outside.pdf"
+            planted = outdir / "paper.pdf"
+            try:
+                planted.symlink_to(outside)
+            except OSError as exc:
+                self.skipTest(f"symlinks unavailable: {exc}")
+
+            published = _publish_pdf(payload, outdir, "paper")
+
+            self.assertEqual(published, outdir / "paper_1.pdf")
+            self.assertTrue(planted.is_symlink())
+            self.assertFalse(outside.exists())
+            self.assertEqual(published.read_bytes(), payload)
+
+    def test_pdf_publication_preserves_existing_file_and_suffixes_name(self) -> None:
+        payload = b"%PDF" + (b"new" * 400)
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            outdir = Path(temporary_directory)
+            existing = outdir / "paper.pdf"
+            existing.write_bytes(b"existing")
+
+            published = _publish_pdf(payload, outdir, "paper")
+
+            self.assertEqual(existing.read_bytes(), b"existing")
+            self.assertEqual(published, outdir / "paper_1.pdf")
+            self.assertEqual(published.read_bytes(), payload)
+
+    def test_valid_pdf_download_still_returns_downloaded_file(self) -> None:
+        payload = b"%PDF" + (b"document" * 200)
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            outdir = Path(temporary_directory)
+            with mock.patch(
+                "literature_searcher.downloader._open_public_https",
+                return_value=PdfResponse(payload),
+            ):
+                success, path, error = Downloader._download_with_url(
+                    "https://example.test/paper.pdf", outdir, "paper"
+                )
+
+            self.assertTrue(success)
+            self.assertIsNone(error)
+            self.assertIsNotNone(path)
+            assert path is not None
+            self.assertEqual(Path(path).read_bytes(), payload)
+
     def test_load_dotenv_populates_missing_values_without_overriding_environment(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             dotenv_path = Path(temporary_directory) / ".env"

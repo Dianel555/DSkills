@@ -3,9 +3,11 @@ PDF下载器: Unpaywall + scihub-cli
 """
 
 import contextlib
+import errno
 import http.client
 import ipaddress
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -14,11 +16,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Iterator, NamedTuple, Optional, Tuple
+from typing import BinaryIO, Iterator, NamedTuple, Optional, Tuple, Union
 
 from . import (
     UNPAYWALL_URL, USER_AGENT, LITERATURE_EMAIL, UVX_FALLBACK_CMD,
-    generate_random_email, unique_path, safe_filename,
+    generate_random_email, safe_filename,
 )
 
 
@@ -186,16 +188,151 @@ def _open_public_https(url: str, timeout: int) -> Iterator[http.client.HTTPRespo
             connection.close()
 
 
+_OUTPUT_ATTEMPTS = 10_000
+_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_BINARY = getattr(os, "O_BINARY", 0)
+_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_TMPFILE = getattr(os, "O_TMPFILE", 0)
+_CREATE_FLAGS = os.O_RDWR | os.O_CREAT | os.O_EXCL | _NOFOLLOW | _CLOEXEC | _BINARY
+_TEMP_FLAGS = os.O_RDWR | _TMPFILE | _CLOEXEC | _BINARY
+_ATOMIC_LINK_UNAVAILABLE = {
+    errno.EACCES,
+    errno.EINVAL,
+    errno.ENOENT,
+    errno.ENOSYS,
+    errno.ENOTDIR,
+    errno.EPERM,
+    errno.EXDEV,
+}
+if hasattr(errno, "EISDIR"):
+    _ATOMIC_LINK_UNAVAILABLE.add(errno.EISDIR)
+if hasattr(errno, "EOPNOTSUPP"):
+    _ATOMIC_LINK_UNAVAILABLE.add(errno.EOPNOTSUPP)
+_OCCUPIED_OUTPUT = {errno.EEXIST}
+if hasattr(errno, "ELOOP"):
+    _OCCUPIED_OUTPUT.add(errno.ELOOP)
+
+
+class _AtomicPublicationUnavailable(Exception):
+    """Raised when this platform cannot publish an anonymous file descriptor."""
+
+
+def _candidate_names(filename_base: str):
+    yield f"{filename_base}.pdf"
+    for index in range(1, _OUTPUT_ATTEMPTS):
+        yield f"{filename_base}_{index}.pdf"
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    remaining = memoryview(data)
+    while remaining:
+        written = os.write(fd, remaining)
+        if written == 0:
+            raise OSError("Could not write PDF data")
+        remaining = remaining[written:]
+
+
+def _write_payload(fd: int, payload: Union[bytes, BinaryIO]) -> None:
+    if isinstance(payload, bytes):
+        _write_all(fd, payload)
+        return
+    payload.seek(0)
+    while True:
+        chunk = payload.read(1024 * 1024)
+        if not chunk:
+            return
+        _write_all(fd, chunk)
+
+
+def _publish_from_anonymous_file(payload: Union[bytes, BinaryIO], dir_fd: int, outdir: Path,
+                                 filename_base: str) -> Path:
+    """Write an unnamed same-directory file, then publish it without replacement."""
+    if not _TMPFILE:
+        raise _AtomicPublicationUnavailable
+    try:
+        fd = os.open(".", _TEMP_FLAGS, 0o666, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in _ATOMIC_LINK_UNAVAILABLE:
+            raise _AtomicPublicationUnavailable from exc
+        raise
+
+    try:
+        _write_payload(fd, payload)
+        # Following this trusted procfs source links the held inode; the destination
+        # is still created atomically and never replaces or follows an existing entry.
+        descriptor_path = f"/proc/self/fd/{fd}"
+        for candidate_name in _candidate_names(filename_base):
+            try:
+                os.link(
+                    descriptor_path,
+                    candidate_name,
+                    dst_dir_fd=dir_fd,
+                    follow_symlinks=True,
+                )
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                if exc.errno in _ATOMIC_LINK_UNAVAILABLE:
+                    raise _AtomicPublicationUnavailable from exc
+                raise
+            return outdir / candidate_name
+        raise RuntimeError(f"Could not create a unique PDF path in {outdir}")
+    finally:
+        os.close(fd)
+
+
+def _publish_exclusively(payload: Union[bytes, BinaryIO], outdir: Path, filename_base: str,
+                         dir_fd: Optional[int] = None) -> Path:
+    """Create an output leaf exclusively, so existing links are never followed."""
+    for candidate_name in _candidate_names(filename_base):
+        target = outdir / candidate_name
+        try:
+            if dir_fd is None:
+                fd = os.open(target, _CREATE_FLAGS, 0o666)
+            else:
+                fd = os.open(candidate_name, _CREATE_FLAGS, 0o666, dir_fd=dir_fd)
+        except OSError as exc:
+            if exc.errno in _OCCUPIED_OUTPUT:
+                continue
+            raise
+        try:
+            _write_payload(fd, payload)
+        finally:
+            os.close(fd)
+        return target
+    raise RuntimeError(f"Could not create a unique PDF path in {outdir}")
+
+
+def _publish_pdf(payload: Union[bytes, BinaryIO], outdir: Path, filename_base: str) -> Path:
+    """Publish a validated PDF without following or replacing output entries."""
+    outdir.mkdir(parents=True, exist_ok=True)
+    supports_held_directory = all(
+        function in os.supports_dir_fd for function in (os.open, os.link)
+    ) and os.link in os.supports_follow_symlinks
+    if not supports_held_directory:
+        return _publish_exclusively(payload, outdir, filename_base)
+
+    dir_fd = os.open(outdir, os.O_RDONLY | _DIRECTORY | _CLOEXEC)
+    try:
+        try:
+            return _publish_from_anonymous_file(payload, dir_fd, outdir, filename_base)
+        except _AtomicPublicationUnavailable:
+            return _publish_exclusively(payload, outdir, filename_base, dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 class Downloader:
     """PDF 下载器（Unpaywall + scihub-cli）。"""
 
     @staticmethod
     def _download_with_url(url: str, outdir: Path, filename_base: str,
                            timeout: int = 60, email: str = None) -> Tuple[bool, Optional[str], Optional[str]]:
-        """直接从URL下载PDF"""
+        """直接从URL下载PDF并通过安全边界发布。"""
         try:
-            # Keep ``email`` in the private API for compatibility, but never
-            # disclose contact identity to metadata-selected publisher hosts.
+            # Keep email for API compatibility, but do not disclose it to a
+            # publisher selected from Unpaywall metadata.
             with _open_public_https(url, timeout) as resp:
                 content_type = resp.headers.get("Content-Type", "")
                 if "pdf" not in content_type.lower() and "octet-stream" not in content_type.lower():
@@ -205,10 +342,7 @@ class Downloader:
                 if len(data) < 1000 or data[:4] != b"%PDF":
                     return False, url, "内容不是有效PDF"
 
-                outdir.mkdir(parents=True, exist_ok=True)
-                target = unique_path(outdir / f"{filename_base}.pdf")
-                with open(target, "wb") as f:
-                    f.write(data)
+                target = _publish_pdf(data, outdir, filename_base)
                 return True, str(target), None
         except Exception as e:
             return False, url, str(e)
@@ -270,12 +404,10 @@ class Downloader:
                 return False, None, "scihub未返回PDF"
 
             best = max(pdfs, key=lambda p: p.stat().st_size)
-            if best.read_bytes()[:4] != b"%PDF":
-                return False, None, "无效PDF"
-
-            outdir.mkdir(parents=True, exist_ok=True)
-            target = unique_path(outdir / f"{filename_base}.pdf")
-            shutil.copy2(best, target)
+            with best.open("rb") as source:
+                if source.read(4) != b"%PDF":
+                    return False, None, "无效PDF"
+                target = _publish_pdf(source, outdir, filename_base)
             return True, str(target), None
 
     @staticmethod
