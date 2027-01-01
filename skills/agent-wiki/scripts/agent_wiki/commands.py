@@ -296,6 +296,7 @@ def cmd_cleanup(args: argparse.Namespace) -> None:
             errors.append({"path": rel, "error": "skipped_link"})
             continue
         source_cleaned = True
+        processed_topics: set[Path] = set()
         for topic_rel in entry.get("derived_topics", []):
             try:
                 topic = config.topic_path(vault, topic_rel)
@@ -303,6 +304,9 @@ def cmd_cleanup(args: argparse.Namespace) -> None:
                 source_cleaned = False
                 errors.append({"path": config.normalize_relpath(topic_rel), "error": "invalid_topic_path"})
                 continue
+            if topic in processed_topics:
+                continue
+            processed_topics.add(topic)
             if not topic.exists():
                 continue
             try:

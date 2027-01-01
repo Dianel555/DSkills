@@ -33,7 +33,14 @@ def remove_source_from_topic(topic_path: str | Path, deleted_rel: str) -> bool:
     path = Path(topic_path)
     meta, body, has_bom = _read_topic(path)
     deleted = config.normalize_relpath(deleted_rel)
-    sources = [config.normalize_relpath(item) for item in meta.get("sources", [])]
+    raw_sources = meta.get("sources", [])
+    if not isinstance(raw_sources, list) or not all(isinstance(item, str) for item in raw_sources):
+        raise TopicError("topic_sources_invalid")
+    sources = [config.normalize_relpath(item) for item in raw_sources]
+    if deleted not in sources:
+        # The cache only identifies cleanup candidates.  The topic's current
+        # frontmatter is the authority for whether that source may be removed.
+        raise TopicError("source_topic_conflict")
     meta["sources"] = [source for source in sources if source != deleted]
     text = frontmatter.dump(meta, body)
     if has_bom:
