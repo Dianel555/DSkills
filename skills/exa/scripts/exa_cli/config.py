@@ -82,6 +82,11 @@ class Config:
         max_retry_wait: int | None = None,
         auth_scheme: str | None = None,
     ) -> None:
+        if api_url is not None and not api_key:
+            raise ValueError("api_key must be provided when api_url is overridden")
+        if self._override_url and api_key is not None and not api_key:
+            raise ValueError("api_key must be provided while api_url is overridden")
+
         if api_url is not None:
             self._override_url = api_url
         if api_key is not None:
@@ -103,6 +108,8 @@ class Config:
 
     @property
     def exa_api_key(self) -> str:
+        if self._override_url and not self._override_key:
+            raise ValueError("api_key must be provided when api_url is overridden")
         if self._override_key:
             return self._override_key
         key = os.getenv("EXA_API_KEY")
