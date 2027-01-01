@@ -106,7 +106,7 @@ class DownloaderSecurityTests(unittest.TestCase):
             reason="OK",
             headers={"Content-Type": "application/pdf"},
         )
-        pdf_response.read.return_value = b"%PDF" + (b"x" * 1000)
+        pdf_response.read1.side_effect = [b"%PDF" + (b"x" * 1000), b""]
 
         first_connection = mock.Mock()
         first_connection.getresponse.return_value = redirect_response

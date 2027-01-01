@@ -1,10 +1,76 @@
+import asyncio
 import json
 import sys
 from datetime import UTC, datetime
+from io import StringIO
 
 from .config import config
 from .http import get_http_client, retry_attempts
 from .prompts import FETCH_PROMPT, SEARCH_PROMPT
+
+# Search and fetch responses are text-sized; keep both streaming and fallback
+# paths within the same documented aggregate byte and elapsed-time budgets.
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+MAX_RESPONSE_SECONDS = 120.0
+
+
+class ResponseLimitError(ValueError):
+    """A remote response exceeded its byte or total-time budget."""
+
+
+def _reject_oversized_content_length(response, max_bytes: int) -> None:
+    value = response.headers.get("Content-Length")
+    if value is None:
+        return
+    try:
+        declared_size = int(value)
+    except (TypeError, ValueError):
+        return
+    if declared_size > max_bytes:
+        raise ResponseLimitError(f"response exceeds {max_bytes}-byte limit")
+
+
+async def _read_bounded_body(response, max_bytes: int) -> bytes:
+    _reject_oversized_content_length(response, max_bytes)
+    body = bytearray()
+    total = 0
+    async for chunk in response.aiter_bytes():
+        total += len(chunk)
+        if total > max_bytes:
+            raise ResponseLimitError(f"response exceeds {max_bytes}-byte limit")
+        body.extend(chunk)
+    return bytes(body)
+
+
+async def _iter_bounded_lines(response, max_bytes: int):
+    """Yield UTF-8 response lines only after counting their source bytes."""
+    _reject_oversized_content_length(response, max_bytes)
+    total = 0
+    pending = bytearray()
+    async for chunk in response.aiter_bytes():
+        total += len(chunk)
+        if total > max_bytes:
+            raise ResponseLimitError(f"response exceeds {max_bytes}-byte limit")
+        pending.extend(chunk)
+        line_start = 0
+        while True:
+            newline = pending.find(b"\n", line_start)
+            if newline < 0:
+                break
+            raw_line = bytes(pending[line_start:newline])
+            line_start = newline + 1
+            yield raw_line.rstrip(b"\r").decode("utf-8", errors="replace")
+        if line_start:
+            del pending[:line_start]
+    if pending:
+        yield bytes(pending).decode("utf-8", errors="replace")
+
+
+async def _within_response_deadline(awaitable, deadline_seconds: float):
+    try:
+        return await asyncio.wait_for(awaitable, timeout=deadline_seconds)
+    except TimeoutError as e:
+        raise ResponseLimitError(f"response exceeded {deadline_seconds:g}-second deadline") from e
 
 
 def _get_local_time_info() -> str:
@@ -92,6 +158,8 @@ class GrokSearchProvider:
             if not content:
                 raise ValueError("Streaming response returned empty content")
             return content
+        except ResponseLimitError:
+            raise
         except Exception as e:
             if config.debug_enabled:
                 print(f"[DEBUG] Streaming failed: {e}, falling back to non-streaming", file=sys.stderr)
@@ -101,15 +169,20 @@ class GrokSearchProvider:
         payload_copy = {**payload, "stream": False}
         client = await get_http_client()
 
+        async def send() -> bytes:
+            async with client.stream(
+                "POST",
+                f"{self.api_url}/chat/completions",
+                headers=self._headers,
+                json=payload_copy,
+            ) as response:
+                response.raise_for_status()
+                return await _read_bounded_body(response, MAX_RESPONSE_BYTES)
+
         async for attempt in retry_attempts(config):
             with attempt:
-                response = await client.post(
-                    f"{self.api_url}/chat/completions",
-                    headers=self._headers,
-                    json=payload_copy,
-                )
-                response.raise_for_status()
-                data = response.json()
+                body = await _within_response_deadline(send(), MAX_RESPONSE_SECONDS)
+                data = json.loads(body)
                 choices = data.get("choices", [])
                 if choices:
                     return choices[0].get("message", {}).get("content", "")
@@ -119,49 +192,56 @@ class GrokSearchProvider:
         payload_copy = {**payload, "stream": True}
         client = await get_http_client()
 
+        async def send() -> str:
+            async with client.stream(
+                "POST",
+                f"{self.api_url}/chat/completions",
+                headers=self._headers,
+                json=payload_copy,
+            ) as response:
+                response.raise_for_status()
+                return await self._parse_streaming_response(response)
+
         async for attempt in retry_attempts(config):
             with attempt:
-                async with client.stream(
-                    "POST",
-                    f"{self.api_url}/chat/completions",
-                    headers=self._headers,
-                    json=payload_copy,
-                ) as response:
-                    response.raise_for_status()
-                    return await self._parse_streaming_response(response)
+                return await _within_response_deadline(send(), MAX_RESPONSE_SECONDS)
 
     async def _parse_streaming_response(self, response) -> str:
-        content = ""
-        full_body_buffer = []
+        async def consume() -> str:
+            content_buffer = StringIO()
+            full_body_buffer = StringIO()
 
-        async for line in response.aiter_lines():
-            line = line.strip()
-            if not line:
-                continue
-            full_body_buffer.append(line)
-
-            if line.startswith("data:"):
-                if line in ("data: [DONE]", "data:[DONE]"):
+            async for line in _iter_bounded_lines(response, MAX_RESPONSE_BYTES):
+                line = line.strip()
+                if not line:
                     continue
+                full_body_buffer.write(line)
+
+                if line.startswith("data:"):
+                    if line in ("data: [DONE]", "data:[DONE]"):
+                        continue
+                    try:
+                        json_str = line[5:].lstrip()
+                        data = json.loads(json_str)
+                        choices = data.get("choices", [])
+                        if choices:
+                            delta = choices[0].get("delta", {})
+                            if "content" in delta:
+                                content_buffer.write(delta["content"])
+                    except (json.JSONDecodeError, IndexError):
+                        continue
+
+            content = content_buffer.getvalue()
+            if not content and full_body_buffer.tell():
                 try:
-                    json_str = line[5:].lstrip()
-                    data = json.loads(json_str)
-                    choices = data.get("choices", [])
-                    if choices:
-                        delta = choices[0].get("delta", {})
-                        if "content" in delta:
-                            content += delta["content"]
-                except (json.JSONDecodeError, IndexError):
-                    continue
+                    full_text = full_body_buffer.getvalue()
+                    data = json.loads(full_text)
+                    if "choices" in data and data["choices"]:
+                        message = data["choices"][0].get("message", {})
+                        content = message.get("content", "")
+                except json.JSONDecodeError:
+                    pass
 
-        if not content and full_body_buffer:
-            try:
-                full_text = "".join(full_body_buffer)
-                data = json.loads(full_text)
-                if "choices" in data and data["choices"]:
-                    message = data["choices"][0].get("message", {})
-                    content = message.get("content", "")
-            except json.JSONDecodeError:
-                pass
+            return content
 
-        return content
+        return await _within_response_deadline(consume(), MAX_RESPONSE_SECONDS)
