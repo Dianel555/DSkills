@@ -95,13 +95,3 @@ def reconstruct_abstract(inverted_index: Optional[Dict[str, List[int]]]) -> str:
 def safe_filename(value: str, fallback: str) -> str:
     cleaned = re.sub(r'[<>:"/\\|?*]+', "_", value).strip("._ ")
     return cleaned[:120] or fallback
-
-
-def unique_path(path: Path) -> Path:
-    if not path.exists():
-        return path
-    for index in range(1, 10_000):
-        candidate = path.with_name(f"{path.stem}_{index}{path.suffix}")
-        if not candidate.exists():
-            return candidate
-    raise RuntimeError(f"Could not create a unique path for {path}")
