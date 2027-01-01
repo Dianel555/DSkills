@@ -3,8 +3,19 @@
 import os
 from unittest.mock import patch
 
+import client as client_module
+import httpx
 import pytest
-from client import AceToolClient
+from client import AceToolClient, ResponseLimitError
+
+
+def _use_mock_transport(monkeypatch, handler):
+    real_client = httpx.Client
+
+    def create_client(**kwargs):
+        return real_client(timeout=kwargs.get("timeout"), transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(client_module.httpx, "Client", create_client)
 
 
 class TestEndpointResolution:
@@ -137,3 +148,78 @@ class TestGetConfigExtended:
             assert "endpoint_effective" in config
             assert "endpoint_env_ready" in config
             assert "search_context_injection" in config
+
+
+class TestResponseLimits:
+    def test_declared_oversized_json_is_rejected_before_read(self, monkeypatch):
+        class UnreadableStream(httpx.SyncByteStream):
+            def __iter__(self):
+                raise AssertionError("oversized declared body must not be consumed")
+                yield b""
+
+        def handler(request):
+            return httpx.Response(
+                200,
+                request=request,
+                headers={"Content-Length": str(client_module.MAX_API_RESPONSE_BYTES + 1)},
+                stream=UnreadableStream(),
+            )
+
+        _use_mock_transport(monkeypatch, handler)
+        client = AceToolClient(base_url="https://example.invalid", token="dummy")
+        with pytest.raises(ResponseLimitError, match="byte limit"):
+            client._post_json("https://example.invalid/prompt", {}, headers=client._get_headers())
+
+    def test_chunked_oversized_json_is_counted_without_length(self):
+        class ChunkedResponse:
+            headers = {}
+
+            @staticmethod
+            def iter_bytes():
+                yield b"1234"
+                yield b"56789"
+
+        with pytest.raises(ResponseLimitError, match="byte limit"):
+            client_module._read_bounded_response(ChunkedResponse(), 8, 1.0)
+
+    def test_chunked_json_preserves_normal_response(self, monkeypatch):
+        class ChunkedStream(httpx.SyncByteStream):
+            def __iter__(self):
+                yield b'{"text":'
+                yield b' "enhanced"}'
+
+        def handler(request):
+            return httpx.Response(200, request=request, stream=ChunkedStream())
+
+        _use_mock_transport(monkeypatch, handler)
+        client = AceToolClient(base_url="https://example.invalid", token="dummy")
+        result = client._post_json("https://example.invalid/prompt", {}, headers=client._get_headers())
+        assert result == {"text": "enhanced"}
+
+    def test_bounded_legacy_sse_preserves_enhanced_text(self, monkeypatch):
+        class ChunkedStream(httpx.SyncByteStream):
+            def __iter__(self):
+                yield b'data: {"text":"enhanced '
+                yield b'prompt"}\n\ndata: [DONE]\n'
+
+        def handler(request):
+            return httpx.Response(200, request=request, stream=ChunkedStream())
+
+        _use_mock_transport(monkeypatch, handler)
+        client = AceToolClient(base_url="https://example.invalid", token="dummy")
+        response = client._post_bounded("https://example.invalid/chat-stream", {}, headers=client._get_headers())
+        assert client._parse_streaming_response(response.text) == "enhanced prompt"
+
+    def test_total_deadline_stops_trickle_response(self):
+        class TrickleResponse:
+            headers = {}
+
+            @staticmethod
+            def iter_bytes():
+                yield b"{}"
+
+        with (
+            patch.object(client_module.time, "monotonic", side_effect=[0.0, 2.0]),
+            pytest.raises(ResponseLimitError, match="deadline"),
+        ):
+            client_module._read_bounded_response(TrickleResponse(), 1024, 1.0)
