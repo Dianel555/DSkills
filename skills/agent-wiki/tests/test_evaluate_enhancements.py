@@ -268,6 +268,44 @@ def test_site_sanitizes_raw_html_and_unsafe_urls(tmp_path: Path) -> None:
     assert "safe text" in article
 
 
+def test_site_blocks_remote_images_but_preserves_local_images_and_links(tmp_path: Path) -> None:
+    pytest.importorskip("markdown")
+    _init(tmp_path)
+    _page(
+        tmp_path,
+        "A.md",
+        {"title": "A"},
+        "![tracking](https://tracker.example/markdown.png)\n\n"
+        '<img src="h&#x74;tps://tracker.example/raw.png" alt="raw">\n\n'
+        "![local](attachments/figure.png)\n\n"
+        "[external](https://example.org/page)",
+    )
+    (tmp_path / "attachments").mkdir()
+    (tmp_path / "attachments" / "figure.png").write_bytes(b"png")
+
+    site.generate_site(tmp_path)
+    rendered = (config.wiki_root(tmp_path) / "site" / "A.html").read_text(encoding="utf-8")
+    article = rendered.split('<main id="main-article"', 1)[1].split("</main>", 1)[0]
+
+    assert 'src="https://tracker.example/' not in article
+    assert "tracker.example" not in article
+    assert 'src="../../attachments/figure.png"' in article
+    assert 'href="https://example.org/page"' in article
+
+
+def test_site_sanitizer_rejects_nonlocal_image_sources() -> None:
+    rendered = site._sanitize_html(
+        '<img src="http://tracker.example/a.png">'
+        '<img src="//tracker.example/b.png">'
+        '<img src="\\\\tracker.example\\c.png">'
+        '<img src="/absolute.png">'
+        '<a href="https://example.org/page">external</a>'
+    )
+
+    assert " src=" not in rendered
+    assert '<a href="https://example.org/page">external</a>' in rendered
+
+
 def test_site_escapes_raw_text_payloads(tmp_path: Path) -> None:
     pytest.importorskip("markdown")
     _init(tmp_path)

@@ -200,7 +200,7 @@ When the vault's sources are **insufficient** to answer fully, supplement with w
 
 ### Optional Static HTML Export
 
-`gen-site` generates a self-contained static site under `wiki/site/` for **local offline browsing** — export is opt-in; Obsidian remains the primary interface. Optional `markdown` package; degrades gracefully to escaped plaintext when absent. Topics and captured reports are both exported; supported footnotes, standard internal links, heading fragments, and local image embeds are preserved. Rendered HTML uses an element/attribute allowlist and safe URL protocols; imported note HTML is data, not executable instructions. Skipped pages are reported in `errors`. Design system, themes, page anatomy, and determinism guarantees: see `references/site-export.md`.
+`gen-site` generates a self-contained static site under `wiki/site/` for **local offline browsing** — export is opt-in; Obsidian remains the primary interface. Optional `markdown` package; degrades gracefully to escaped plaintext when absent. Topics and captured reports are both exported; supported footnotes, standard internal links, heading fragments, and local image embeds are preserved. Rendered HTML uses an element/attribute allowlist and safe URL protocols; external links remain clickable, while remote image sources are removed so opening an export does not request them. Imported note HTML is data, not executable instructions. Skipped pages are reported in `errors`. Design system, themes, page anatomy, and determinism guarantees: see `references/site-export.md`.
 
 **Workflow**:
 1. Run `gen-site` to generate/refresh the site
