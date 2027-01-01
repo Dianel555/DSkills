@@ -323,6 +323,10 @@ def run_agy_print(cmd: list[str], cwd: str, timeout_s: int) -> tuple[int, str, s
 
 
 def build_agy_cmd(agy_path: str, args) -> list[str]:
+    unsafe_unrestricted = bool(getattr(args, "unsafe_unrestricted", False))
+    if unsafe_unrestricted and (getattr(args, "sandbox", False) or getattr(args, "no_skip_permissions", False)):
+        raise ValueError("--unsafe-unrestricted cannot be combined with --sandbox or --no-skip-permissions")
+
     cmd = [
         agy_path,
         "--print",
@@ -332,14 +336,14 @@ def build_agy_cmd(agy_path: str, args) -> list[str]:
         "--add-dir",
         str(args.cd),
     ]
-    if not args.no_skip_permissions:
+    if unsafe_unrestricted:
         cmd.append("--dangerously-skip-permissions")
+    else:
+        cmd.append("--sandbox")
     if args.model:
         cmd += ["--model", resolve_model_alias(args.model)]
     if args.SESSION_ID:
         cmd += ["--conversation", args.SESSION_ID]
-    if args.sandbox:
-        cmd.append("--sandbox")
     return cmd
 
 
@@ -546,12 +550,20 @@ def main() -> None:
         default="",
         help="Resume a conversation by UUID. Maps to agy --conversation.",
     )
-    parser.add_argument("--sandbox", action="store_true", help="Run in agy sandbox mode.")
+    parser.add_argument(
+        "--unsafe-unrestricted",
+        action="store_true",
+        help="Disable the agy sandbox and auto-approve every tool call. Use only for an explicitly trusted workspace.",
+    )
+    parser.add_argument(
+        "--sandbox",
+        action="store_true",
+        help="Deprecated compatibility flag; sandbox mode is now the default.",
+    )
     parser.add_argument(
         "--no-skip-permissions",
         action="store_true",
-        help="Do NOT pass --dangerously-skip-permissions. WARNING: with "
-        "default toolPermission=request-review, print mode WILL HANG.",
+        help="Deprecated compatibility flag; permission checks are now the default.",
     )
     parser.add_argument(
         "--print-timeout",
@@ -580,6 +592,8 @@ def main() -> None:
 
     if not args.PROMPT or not args.cd:
         parser.error("the following arguments are required: --PROMPT, --cd")
+    if args.unsafe_unrestricted and (args.sandbox or args.no_skip_permissions):
+        parser.error("--unsafe-unrestricted cannot be combined with --sandbox or --no-skip-permissions")
     cmd_run(args)
 
 

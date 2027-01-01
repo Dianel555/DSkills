@@ -17,7 +17,8 @@ python scripts/agy_bridge.py --cd "/path/to/project" --PROMPT "Your task"
 ```
 usage: agy_bridge.py [-h] --PROMPT PROMPT --cd CD
                      [--model MODEL] [--SESSION_ID SESSION_ID]
-                     [--sandbox] [--no-skip-permissions]
+                     [--unsafe-unrestricted] [--sandbox]
+                     [--no-skip-permissions]
                      [--print-timeout PRINT_TIMEOUT]
                      [--return-all-messages]
                      {check,plugin} ...
@@ -33,11 +34,14 @@ options:
                         settings.json default.
   --SESSION_ID SESSION_ID
                         Resume a conversation by UUID. Maps to agy --conversation.
-  --sandbox             Run in agy sandbox mode.
+  --unsafe-unrestricted
+                        Disable the agy sandbox and auto-approve every tool call.
+                        Use only for an explicitly trusted workspace.
+  --sandbox             Deprecated compatibility flag; sandbox mode is now the
+                        default.
   --no-skip-permissions
-                        Do NOT pass --dangerously-skip-permissions. WARNING:
-                        with default toolPermission=request-review, print mode
-                        WILL HANG. Only for interactive review workflows.
+                        Deprecated compatibility flag; permission checks are now
+                        the default.
   --print-timeout PRINT_TIMEOUT
                         agy --print-timeout (e.g. 5m, 10m). Default 10m.
   --return-all-messages
@@ -96,7 +100,9 @@ The bridge does not retry. A 400 geo rejection will almost certainly fail again 
 
 ## Security Note
 
-By default the bridge passes `--dangerously-skip-permissions` to agy. This is **mandatory for non-interactive `--print` mode** because agy's default `toolPermission` is `request-review`, which blocks waiting for a human to approve tool calls — and since `--print` captures no TTY, the process hangs until timeout. With `--dangerously-skip-permissions`, agy auto-approves all tool calls. Only pass `--no-skip-permissions` if agy can service interactive permission prompts. The bridge always runs under a hard outer timeout (`--print-timeout` + 60s) so a hung agy cannot block indefinitely.
+By default the bridge passes `--sandbox` and keeps agy's `request-review` tool permission. Because non-interactive `--print` mode has no TTY, a run that requests an unapproved tool can wait until the bridge's hard outer timeout (`--print-timeout` + 60s). This fail-closed default prevents lower-trust workspace content from receiving automatically approved host tool access.
+
+`--unsafe-unrestricted` restores the previous unattended behavior by omitting `--sandbox` and passing `--dangerously-skip-permissions`, which auto-approves every tool call. Use it only after explicitly trusting the workspace and accepting that its content can influence tools running with the invoking user's authority. `--sandbox` and `--no-skip-permissions` remain accepted as deprecated compatibility flags for callers that already selected the safe behavior.
 
 ## Known Limitations
 

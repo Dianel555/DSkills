@@ -156,6 +156,7 @@ def run_failed_session(db: Path, new_error: str = "") -> dict:
     args = types.SimpleNamespace(
         PROMPT="probe",
         cd=db.parent,
+        unsafe_unrestricted=False,
         no_skip_permissions=False,
         model="",
         SESSION_ID=db.stem,
@@ -229,6 +230,7 @@ def test_prompt_carries_output_protocol():
     args = types.SimpleNamespace(
         PROMPT="write CSS",
         cd=Path("."),
+        unsafe_unrestricted=False,
         no_skip_permissions=False,
         model="",
         SESSION_ID="",
@@ -237,3 +239,39 @@ def test_prompt_carries_output_protocol():
     )
     cmd = bridge.build_agy_cmd("agy", args)
     assert "OUTPUT PROTOCOL" in cmd[2], "OUTPUT_PROTOCOL missing from PROMPT"
+
+
+def test_default_command_is_sandboxed_and_keeps_permissions():
+    args = types.SimpleNamespace(
+        PROMPT="review code",
+        cd=Path("."),
+        unsafe_unrestricted=False,
+        no_skip_permissions=False,
+        model="",
+        SESSION_ID="",
+        sandbox=False,
+        print_timeout="10m",
+    )
+
+    cmd = bridge.build_agy_cmd("agy", args)
+
+    assert "--sandbox" in cmd, "default delegation must stay inside the agy sandbox"
+    assert "--dangerously-skip-permissions" not in cmd, "default delegation must retain tool approval"
+
+
+def test_unrestricted_mode_requires_explicit_opt_in():
+    args = types.SimpleNamespace(
+        PROMPT="review trusted code",
+        cd=Path("."),
+        unsafe_unrestricted=True,
+        no_skip_permissions=False,
+        model="",
+        SESSION_ID="",
+        sandbox=False,
+        print_timeout="10m",
+    )
+
+    cmd = bridge.build_agy_cmd("agy", args)
+
+    assert "--dangerously-skip-permissions" in cmd
+    assert "--sandbox" not in cmd
