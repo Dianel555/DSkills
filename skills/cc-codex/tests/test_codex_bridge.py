@@ -5,6 +5,7 @@ These mock run_shell_command / subprocess; no real codex process is launched.
 """
 
 import importlib.util
+import io
 import json
 import subprocess
 import sys
@@ -45,12 +46,13 @@ def _run_main(monkeypatch, capsys, fake_run, argv_extra):
 
 
 def test_last_message_fallback_recovers_corrupted_answer(monkeypatch, capsys):
-    """A+E: agent_message line is corrupted JSON, but --output-last-message holds the answer."""
+    """A corrupted final event must not leave the bridge returning a preamble."""
 
     def fake_run(cmd, idle_timeout=300.0, stderr_sink=None):
         path = cmd[cmd.index("--output-last-message") + 1]
         Path(path).write_text("hello world", encoding="utf-8")
         yield json.dumps({"type": "thread.started", "thread_id": "sess-123"})
+        yield json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Working..."}})
         yield '{"item": {"type": "agent_message", "text": "hel'  # truncated/corrupt
         yield json.dumps({"type": "turn.completed"})
 
@@ -537,3 +539,55 @@ def test_output_reader_is_daemon_thread(monkeypatch):
     monkeypatch.setattr(cb.subprocess, "Popen", lambda command, **kwargs: _FakeProcess())
     list(cb.run_shell_command(["codex", "exec", "--", "x"], idle_timeout=0))
     assert created and all(t.daemon for t in created)
+
+
+def test_completed_turn_does_not_stop_reading_later_events(monkeypatch):
+    completed = '{"type":"turn.completed"}'
+    later = '{"type":"item.completed","item":{"type":"agent_message","text":"Later answer"}}'
+    proc = _FakeProcess()
+    proc.stdout = io.StringIO(f"{completed}\n{later}\n{completed}\n")
+    monkeypatch.setattr(cb.subprocess, "Popen", lambda *args, **kwargs: proc)
+
+    assert list(cb.run_shell_command(["codex", "exec", "--", "prompt"])) == [completed, later, completed]
+
+
+def test_nonzero_exit_after_completed_turn_is_a_failure(monkeypatch, capsys):
+    class FailedProcess(_FakeProcess):
+        def wait(self, timeout=None):
+            return 2
+
+    proc = FailedProcess()
+    proc.stdout = io.StringIO(
+        '{"type":"thread.started","thread_id":"sess-exit"}\n'
+        '{"type":"item.completed","item":{"type":"agent_message","text":"Partial answer"}}\n'
+        '{"type":"turn.completed"}\n'
+    )
+    monkeypatch.setattr(cb.subprocess, "Popen", lambda *args, **kwargs: proc)
+
+    out = _run_main(monkeypatch, capsys, cb.run_shell_command, [])
+
+    assert out["success"] is False
+    assert "exited with status 2" in out["error"]
+
+
+def test_incomplete_followup_turn_cannot_reuse_previous_completion(monkeypatch, capsys):
+    def fake_run(cmd, idle_timeout=300.0, stderr_sink=None):
+        yield '{"type":"thread.started","thread_id":"sess-followup"}'
+        yield '{"type":"item.completed","item":{"type":"agent_message","text":"First answer"}}'
+        yield '{"type":"turn.completed"}'
+        yield '{"type":"turn.started"}'
+        yield '{"type":"item.completed","item":{"type":"agent_message","text":"Working..."}}'
+
+    out = _run_main(monkeypatch, capsys, fake_run, [])
+    assert out["success"] is False
+    assert "did not complete" in out["error"]
+
+
+def test_missing_codex_binary_returns_json_error(monkeypatch, capsys):
+    def missing_binary(*args, **kwargs):
+        raise FileNotFoundError("codex")
+
+    monkeypatch.setattr(cb.subprocess, "Popen", missing_binary)
+    out = _run_main(monkeypatch, capsys, cb.run_shell_command, [])
+    assert out["success"] is False
+    assert "codex binary not found" in out["error"]

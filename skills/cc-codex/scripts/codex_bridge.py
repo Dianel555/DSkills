@@ -135,8 +135,8 @@ def run_shell_command(
     """Execute a command and stream its output line-by-line.
 
     idle_timeout: terminate the process if no line is produced for this many
-    seconds (0 disables). On timeout a synthetic `_bridge_fatal` error line is
-    yielded so callers can report a hard failure instead of hanging forever.
+    seconds (0 disables). Launch errors, timeouts, and nonzero exits emit a
+    synthetic `_bridge_fatal` event.
     stderr_sink: if provided, the child's stderr is drained into it on a separate
     thread (kept off stdout so it cannot corrupt the JSON stream).
     """
@@ -155,17 +155,26 @@ def run_shell_command(
             cmd = cmd[:-1] + ["-"]
     popen_cmd = _prepare_popen_cmd(cmd, env)
 
-    process = subprocess.Popen(
-        popen_cmd,
-        shell=False,
-        stdin=subprocess.PIPE if stdin_prompt is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        universal_newlines=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-    )
+    try:
+        process = subprocess.Popen(
+            popen_cmd,
+            shell=False,
+            stdin=subprocess.PIPE if stdin_prompt is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+    except OSError as error:
+        message = (
+            "codex binary not found in PATH"
+            if isinstance(error, FileNotFoundError)
+            else f"could not start codex: {error}"
+        )
+        yield json.dumps({"type": "error", "message": f"[bridge] {message}", "_bridge_fatal": True})
+        return
 
     if stdin_prompt is not None and process.stdin is not None:
 
@@ -184,35 +193,26 @@ def run_shell_command(
         if process.poll() is not None:
             return
         if _is_windows():
-            subprocess.run(
-                ["taskkill", "/T", "/F", "/PID", str(process.pid)],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-        else:
-            process.terminate()
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(process.pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+        if process.poll() is None:
+            with contextlib.suppress(OSError):
+                process.kill()
 
     output_queue: queue.Queue[str | None] = queue.Queue()
-    graceful_shutdown_delay = 0.3
-
-    def is_turn_completed(line: str) -> bool:
-        try:
-            data = json.loads(line)
-            return data.get("type") == "turn.completed"
-        except (json.JSONDecodeError, AttributeError, TypeError):
-            return False
 
     def read_output() -> None:
         if process.stdout:
             for line in iter(process.stdout.readline, ""):
-                stripped = line.strip()
-                output_queue.put(stripped)
-                if is_turn_completed(stripped):
-                    time.sleep(graceful_shutdown_delay)
-                    terminate_process_tree()
-                    break
+                # A completed turn can be followed by another turn or final output on disk.
+                output_queue.put(line.rstrip("\r\n"))
             process.stdout.close()
         output_queue.put(None)
 
@@ -231,6 +231,7 @@ def run_shell_command(
     err_thread.start()
 
     last_activity = time.monotonic()
+    fatal_error = ""
     while True:
         try:
             line = output_queue.get(timeout=0.5)
@@ -242,21 +243,19 @@ def run_shell_command(
             if process.poll() is not None and not thread.is_alive():
                 break
             if idle_timeout and (time.monotonic() - last_activity) > idle_timeout:
+                fatal_error = f"idle timeout after {idle_timeout:.0f}s with no output"
                 terminate_process_tree()
-                yield json.dumps(
-                    {
-                        "type": "error",
-                        "message": f"[bridge] idle timeout after {idle_timeout:.0f}s with no output",
-                        "_bridge_fatal": True,
-                    }
-                )
                 break
 
     try:
-        process.wait(timeout=5)
+        returncode = process.wait(timeout=5)
+        if returncode and not fatal_error:
+            fatal_error = f"codex exited with status {returncode}"
     except subprocess.TimeoutExpired:
+        fatal_error = fatal_error or "codex did not exit after closing stdout"
         terminate_process_tree()
-        process.wait()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=5)
     thread.join(timeout=5)
     err_thread.join(timeout=5)
 
@@ -267,6 +266,9 @@ def run_shell_command(
                 yield line
         except queue.Empty:
             break
+
+    if fatal_error:
+        yield json.dumps({"type": "error", "message": f"[bridge] {fatal_error}", "_bridge_fatal": True})
 
 
 def windows_escape(prompt):
@@ -338,7 +340,7 @@ def run_passthrough(subcommand: str, extra: list[str], timeout: float = 120.0) -
         emit({"success": False, "output": "", "error": "codex binary not found in PATH", "returncode": 127})
 
 
-def build_exec_cmd(args) -> list[str]:
+def build_exec_cmd(args) -> tuple[list[str], str]:
     """Build `codex exec ...` argv from parsed run args."""
     last_fd, last_msg_path = tempfile.mkstemp(prefix="codex_last_", suffix=".txt")
     os.close(last_fd)
@@ -392,7 +394,7 @@ def cmd_run(args) -> None:
     err_message = ""
     thread_id = None
     turn_completed = False
-    timed_out = False
+    bridge_failed = False
     stderr_sink: list[str] = []
 
     # Persist the raw JSONL stream incrementally so partial output survives a
@@ -421,13 +423,18 @@ def cmd_run(args) -> None:
             if line_dict.get("thread_id") is not None:
                 thread_id = line_dict.get("thread_id")
             if line_dict.get("_bridge_fatal"):
-                timed_out = True
+                bridge_failed = True
                 success = False
             # Error/reconnect events appear either top-level (codex <= 0.130) or
             # item-level (codex 0.136: item.completed + item.type == "error").
             top_type = line_dict.get("type", "")
-            if top_type == "turn.completed":
+            if top_type == "turn.started":
+                turn_completed = False
+                agent_messages = ""
+            elif top_type == "turn.completed":
                 turn_completed = True
+            elif top_type == "turn.failed":
+                turn_completed = False
             err_text = ""
             if "fail" in top_type:
                 err_text = (line_dict.get("error") or {}).get("message", "") or line_dict.get("message", "")
@@ -454,9 +461,9 @@ def cmd_run(args) -> None:
 
     stream_fp.close()
 
-    # Parse-independent fallback: codex wrote the final answer to a file via
-    # --output-last-message, so a corrupted/dropped agent_message line is recoverable.
-    if len(agent_messages) == 0:
+    # Prefer the final answer written by Codex. A corrupted final JSONL event
+    # can leave an intermediate message as the last parseable agent_message.
+    if turn_completed and not bridge_failed:
         try:
             file_msg = Path(last_msg_path).read_text(encoding="utf-8", errors="replace").strip()
         except OSError:
@@ -481,15 +488,13 @@ def cmd_run(args) -> None:
         # is an intermediate preamble. Hard failures (e.g. 429 retry
         # exhaustion) must surface instead of being masked by a preamble.
         success = False
-        err_message = (
-            "Codex turn did not complete: no `turn.completed` event was observed; "
-            "any captured agent_message is intermediate narration, not the final answer. "
-            "Inspect `stream_file` for details." + ("\n\n" + err_message.lstrip() if err_message else "")
+        err_message = "The last Codex turn did not complete. Inspect `stream_file` for details." + (
+            "\n\n" + err_message.lstrip() if err_message else ""
         )
-    elif len(agent_messages) > 0 and thread_id is not None and not timed_out:
+    elif len(agent_messages) > 0 and thread_id is not None and not bridge_failed:
         # Turn completed with both thread_id and agent_messages → transient errors
         # mid-stream (reconnects, decode noise) must not bury the final answer.
-        # A hard idle timeout (timed_out) is exempt: never report it as success.
+        # Launch, process exit, and timeout failures still surface as errors.
         success = True
         err_message = ""
 

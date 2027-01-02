@@ -12,7 +12,9 @@ python scripts/codex_bridge.py --cd "/path/to/project" --PROMPT "Your task"
 
 **Output:** JSON with `success`, `SESSION_ID`, `agent_messages`, `stream_file` (path to the raw JSONL stream persisted line-by-line), optional `stderr` (codex diagnostics; lines repeated verbatim except for their timestamp are collapsed to one line with an `[xN]` count), and optional `error`.
 
-Headless `exec` runs with approvals disabled by Codex itself; bridge `--yolo` maps to Codex's `--dangerously-bypass-approvals-and-sandbox`. Stdin is detached, so an approval prompt could never be answered. On Windows the PROMPT is delivered via stdin (`-` positional) to bypass cmd.exe quoting/length limits.
+The bridge invokes non-interactive `codex exec` with the selected sandbox and delegates approval handling to Codex. The global `--ask-for-approval` flag is not required for `exec`. Bridge `--yolo` maps to Codex's `--dangerously-bypass-approvals-and-sandbox`. On Windows with a `.cmd` or `.bat` launcher, the bridge sends the prompt over stdin (`-` positional) to avoid cmd.exe quoting and length limits.
+
+The bridge reads JSONL until Codex exits and prefers the final reply from `--output-last-message`. A successful result requires a completed turn and a zero exit code. On failures, use `error`, `stderr`, and `stream_file` to diagnose the invocation.
 
 ## Parameters
 

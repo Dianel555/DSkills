@@ -1,4 +1,5 @@
 .ace-tool/
+.ace-tool.lock
 TESTING.md
 .pre-commit-config.yaml
 
