@@ -67,11 +67,13 @@ def _augment_path_env(env: dict) -> None:
     path_key = next((key for key in env if key.upper() == "PATH"), "PATH")
     path_entries = [entry for entry in env.get(path_key, "").split(os.pathsep) if entry]
     lower_set = {entry.lower() for entry in path_entries}
+    # Prepend as one block so the candidates keep their priority order.
+    missing: list[str] = []
     for candidate in _get_windows_bin_paths():
         if candidate.is_dir() and str(candidate).lower() not in lower_set:
-            path_entries.insert(0, str(candidate))
+            missing.append(str(candidate))
             lower_set.add(str(candidate).lower())
-    env[path_key] = os.pathsep.join(path_entries)
+    env[path_key] = os.pathsep.join(missing + path_entries)
 
 
 def _resolve_executable(name: str, env: dict) -> str:
@@ -188,8 +190,14 @@ def build_claude_cmd(args) -> tuple[list[str], str]:
 
     if args.model:
         cmd.extend(["--model", args.model])
+    if getattr(args, "effort", ""):
+        cmd.extend(["--effort", args.effort])
+    if getattr(args, "fallback_model", ""):
+        cmd.extend(["--fallback-model", args.fallback_model])
     if args.permission_mode:
         cmd.extend(["--permission-mode", args.permission_mode])
+    if getattr(args, "permission_prompts", ""):
+        cmd.extend(["--permission-prompts", args.permission_prompts])
     if args.dangerously_skip_permissions:
         cmd.append("--dangerously-skip-permissions")
 
@@ -198,7 +206,9 @@ def build_claude_cmd(args) -> tuple[list[str], str]:
     else:
         cmd.extend(["--session-id", session_id])
 
-    cmd.append(args.PROMPT)
+    # `--` keeps a prompt that starts with "-" (e.g. a Markdown list) from being
+    # parsed as an option; claude otherwise exits with `error: unknown option`.
+    cmd.extend(["--", args.PROMPT])
     return cmd, session_id
 
 
@@ -248,6 +258,21 @@ def _stop_process(process: subprocess.Popen) -> None:
             process.wait(timeout=5)
 
 
+class ClaudeLaunchError(RuntimeError):
+    """The claude process could not be started."""
+
+
+def _launch_error(exc: OSError) -> str:
+    """Describe a process-start failure without calling every OSError "not found".
+
+    CreateProcess reports an over-long command line as FileNotFoundError with
+    winerror 206, which is not a missing binary.
+    """
+    if isinstance(exc, FileNotFoundError) and getattr(exc, "winerror", None) != 206:
+        return "claude binary not found in PATH"
+    return f"could not run claude: {exc}"
+
+
 def _stream_claude_output(
     popen_cmd,
     workspace: str,
@@ -255,25 +280,34 @@ def _stream_claude_output(
     timeout: float | None,
     stderr_sink: list[str],
     stdin_prompt: str | None = None,
+    exit_status: dict | None = None,
 ) -> Iterator[str]:
     """Yield Claude JSONL records while draining stderr concurrently."""
-    process = subprocess.Popen(
-        popen_cmd,
-        shell=False,
-        cwd=workspace,
-        stdin=subprocess.PIPE if stdin_prompt is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-    )
+    try:
+        process = subprocess.Popen(
+            popen_cmd,
+            shell=False,
+            cwd=workspace,
+            stdin=subprocess.PIPE if stdin_prompt is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+    except OSError as exc:
+        raise ClaudeLaunchError(_launch_error(exc)) from exc
     if stdin_prompt is not None and process.stdin is not None:
 
         def write_prompt() -> None:
             with contextlib.suppress(BrokenPipeError, OSError, ValueError):
-                process.stdin.write(stdin_prompt)
+                # Text-mode stdin would translate "\n" to "\r\n" on Windows.
+                buffer = getattr(process.stdin, "buffer", None)
+                if buffer is None:
+                    process.stdin.write(stdin_prompt)
+                else:
+                    buffer.write(stdin_prompt.encode("utf-8", errors="replace"))
             with contextlib.suppress(BrokenPipeError, OSError, ValueError):
                 process.stdin.close()
 
@@ -318,7 +352,9 @@ def _stream_claude_output(
             yield line
 
         try:
-            process.wait(timeout=5)
+            returncode = process.wait(timeout=5)
+            if exit_status is not None:
+                exit_status["returncode"] = returncode
         except subprocess.TimeoutExpired:
             _stop_process(process)
         stderr_thread.join(timeout=1)
@@ -344,6 +380,22 @@ def _event_text(value) -> str:
     if isinstance(value, str):
         return value.strip()
     return json.dumps(value, ensure_ascii=False)
+
+
+def _result_error(event: dict) -> str:
+    """Explain a failed result record that has no result text.
+
+    error_* subtypes carry `errors` instead of `result`; a failed API call can
+    end as subtype=success with is_error set and an empty result.
+    """
+    errors = event.get("errors")
+    if isinstance(errors, list):
+        detail = "\n".join(item.strip() for item in errors if isinstance(item, str) and item.strip())
+        if detail:
+            return detail
+    fields = ("subtype", "terminal_reason", "api_error", "api_error_status")
+    details = [f"{key}={event[key]}" for key in fields if event.get(key) not in (None, "")]
+    return "Claude reported an error" + (f" ({', '.join(details)})" if details else "")
 
 
 def _describe_retry_events(retry_events: list[dict]) -> str:
@@ -402,13 +454,14 @@ def run_passthrough(subcommand: str, extra: list[str], timeout: float = 120.0) -
                 "returncode": -1,
             }
         )
-    except FileNotFoundError:
+    except OSError as exc:
+        error = _launch_error(exc)
         emit(
             {
                 "success": False,
                 "output": "",
-                "error": "claude binary not found in PATH",
-                "returncode": 127,
+                "error": error,
+                "returncode": 127 if error == "claude binary not found in PATH" else 126,
             }
         )
 
@@ -445,7 +498,9 @@ def cmd_run(args) -> None:
     if _is_windows() and len(cmd) > 2 and cmd[0] == "claude" and cmd[1] == "-p":
         resolved = _resolve_executable(cmd[0], env)
         if Path(resolved).suffix.lower() in {".cmd", ".bat"}:
-            stdin_prompt = cmd.pop()
+            # build_claude_cmd always ends with ["--", PROMPT]; drop both.
+            stdin_prompt = cmd[-1]
+            del cmd[-2:]
     popen_cmd = _prepare_popen_cmd(cmd, env)
     try:
         stream_file = _create_stream_file(getattr(args, "stream_file", ""))
@@ -457,9 +512,12 @@ def cmd_run(args) -> None:
     all_messages: list[dict] = []
     parse_errors: list[str] = []
     retry_events: list[dict] = []
-    result_seen = False
-    result_success = False
-    result_text = ""
+    # A run that waits for background work writes one result per turn
+    # (Claude Code >= 2.1.259); the last one answers the run.
+    results: list[dict] = []
+    final: dict | None = None
+    error = ""
+    exit_status: dict = {}
 
     try:
         with stream:
@@ -470,6 +528,7 @@ def cmd_run(args) -> None:
                 args.timeout,
                 stderr_lines,
                 stdin_prompt,
+                exit_status,
             ):
                 stream.write(f"{line}\n")
                 stream.flush()
@@ -490,79 +549,57 @@ def cmd_run(args) -> None:
                 if event.get("subtype") == "api_retry":
                     retry_events.append(event)
                 if event.get("type") == "result":
-                    result_seen = True
-                    result_success = event.get("subtype") == "success" and not event.get("is_error", False)
-                    result_text = _event_text(event.get("result"))
+                    results.append(event)
     except subprocess.TimeoutExpired as exc:
         error = f"claude timed out after {args.timeout}s"
         if retry_detail := _describe_retry_events(retry_events):
             error += f" ({retry_detail})"
-        result = {
-            "success": False,
-            "SESSION_ID": _resumable_session_id(args, session_id, bool(all_messages)),
-            "error": error,
-            "stream_file": str(stream_file),
-        }
-        stderr = "\n".join(stderr_lines).strip()
-        if not stderr:
-            stderr = _coerce_stream_text(getattr(exc, "stderr", None)).strip()
-        if getattr(args, "return_all_messages", False):
-            result["all_messages"] = all_messages
-        if stderr:
-            result["stderr"] = stderr
-        emit(result)
-        return
+        if not stderr_lines and (timeout_stderr := _coerce_stream_text(getattr(exc, "stderr", None)).strip()):
+            stderr_lines.append(timeout_stderr)
     except KeyboardInterrupt:
-        result = {
-            "success": False,
-            "SESSION_ID": _resumable_session_id(args, session_id, bool(all_messages)),
-            "error": "claude interrupted",
-            "stream_file": str(stream_file),
-        }
-        if getattr(args, "return_all_messages", False):
-            result["all_messages"] = all_messages
-        emit(result)
-        return
-    except FileNotFoundError:
-        emit(
-            {
-                "success": False,
-                "error": "claude binary not found in PATH",
-                "stream_file": str(stream_file),
-            }
-        )
-        return
-
-    stderr = "\n".join(stderr_lines).strip()
-    if result_seen and result_success and result_text:
-        result = {
-            "success": True,
-            "SESSION_ID": _resumable_session_id(args, session_id, bool(all_messages)),
-            "agent_messages": result_text,
-            "stream_file": str(stream_file),
-        }
-        if getattr(args, "return_all_messages", False):
-            result["all_messages"] = all_messages
-        if stderr:
-            result["stderr"] = stderr
-        emit(result)
-        return
-
-    if result_seen:
-        error = result_text or "Claude result contained no assistant text."
+        error = "claude interrupted"
+    except ClaudeLaunchError as exc:
+        error = str(exc)
     else:
-        error = "Claude stream ended without a result event."
-        if parse_errors:
-            error += f" Parse errors: {'; '.join(parse_errors)}"
+        if results:
+            final = results.pop()
+        else:
+            error = "Claude stream ended without a result event."
+            if parse_errors:
+                error += f" Parse errors: {'; '.join(parse_errors)}"
+
+    result_text = ""
+    if final is not None:
+        result_text = _event_text(final.get("result"))
+        if final.get("subtype") != "success" or final.get("is_error", False):
+            error = result_text or _result_error(final)
+        elif not result_text:
+            error = "Claude result contained no assistant text."
+
+    # Check subprocess exit code - the process may have exited with an error
+    # even if result events indicated success
+    if not error and exit_status.get("returncode"):
+        error = f"Claude process exited with code {exit_status['returncode']}"
+        if retry_detail := _describe_retry_events(retry_events):
+            error += f" ({retry_detail})"
+
     result = {
-        "success": False,
+        "success": not error,
         "SESSION_ID": _resumable_session_id(args, session_id, bool(all_messages)),
-        "error": error,
-        "stream_file": str(stream_file),
     }
+    if error:
+        result["error"] = error
+    else:
+        result["agent_messages"] = result_text
+    result["stream_file"] = str(stream_file)
+    # Same contract as upstream `--output-format json` (2.1.353): answers of
+    # earlier turns, oldest first, present only when there was one. On a
+    # timeout or interrupt no result is final, so every answer lands here.
+    if earlier := [text for item in results if (text := _event_text(item.get("result")))]:
+        result["earlier_results"] = earlier
     if getattr(args, "return_all_messages", False):
         result["all_messages"] = all_messages
-    if stderr:
+    if stderr := "\n".join(stderr_lines).strip():
         result["stderr"] = stderr
     emit(result)
 
@@ -593,10 +630,27 @@ def main() -> None:
         help="Claude model override. Omit to inherit the configured default.",
     )
     parser.add_argument(
+        "--effort",
+        default="",
+        choices=["", "low", "medium", "high", "xhigh", "max"],
+        help="Set reasoning effort level (Claude Code 2.1+).",
+    )
+    parser.add_argument(
+        "--fallback-model",
+        default="",
+        help="Fallback model when the primary model is unavailable (Claude Code 2.1+).",
+    )
+    parser.add_argument(
         "--permission-mode",
         default="",
         choices=[""] + PERMISSION_MODES,
         help="Claude permission mode override. Omit to preserve the configured default.",
+    )
+    parser.add_argument(
+        "--permission-prompts",
+        default="",
+        choices=["", "host", "none"],
+        help="Who answers permission prompts in print mode (Claude Code 2.1.259+): 'host' (default) sends to SDK host, 'none' denies automatically.",
     )
     parser.add_argument(
         "--dangerously-skip-permissions",

@@ -5,6 +5,7 @@ These tests mock subprocess execution; no real Claude process is launched.
 """
 
 import importlib.util
+import io
 import json
 import subprocess
 import sys
@@ -121,7 +122,7 @@ def test_success_envelope_and_workspace_coherence(monkeypatch, capsys, tmp_path)
     captured = {}
     stream_file = tmp_path / "claude-stream.jsonl"
 
-    def fake_stream(popen_cmd, workspace, env, timeout, stderr_sink, stdin_prompt=None):
+    def fake_stream(popen_cmd, workspace, env, timeout, stderr_sink, stdin_prompt=None, exit_status=None):
         captured["popen_cmd"] = popen_cmd
         captured["workspace"] = workspace
         captured["timeout"] = timeout
@@ -222,10 +223,112 @@ def test_result_error_is_not_masked_by_assistant_message(monkeypatch, capsys, tm
     assert Path(out["stream_file"]).is_file()
 
 
+def _result(**fields):
+    return _stream_event({"type": "result", "subtype": "success", "is_error": False, **fields})
+
+
+def test_background_turns_keep_the_prompt_answer(monkeypatch, capsys, tmp_path):
+    """Claude Code >= 2.1.259 writes one result per turn when background work
+    starts later turns. The last result is authoritative (as in upstream json
+    output) and the earlier answers must survive in earlier_results."""
+    notification = {"origin": {"kind": "task-notification"}}
+
+    def fake_stream(*args, **kwargs):
+        yield _result(result_index=0, result="prompt answer")
+        yield _result(result_index=1, num_turns=0, result="", **notification)
+        yield _result(result_index=2, result="background done", **notification)
+
+    monkeypatch.setattr(cb, "_stream_claude_output", fake_stream)
+    out = _run_main(monkeypatch, capsys, ["--cd", str(tmp_path), "--PROMPT", "go"])
+
+    assert out["success"] is True
+    assert out["agent_messages"] == "background done"
+    assert out["earlier_results"] == ["prompt answer"]
+
+
+def test_single_result_envelope_has_no_earlier_results(monkeypatch, capsys, tmp_path):
+    def fake_stream(*args, **kwargs):
+        yield _result(result="only answer")
+
+    monkeypatch.setattr(cb, "_stream_claude_output", fake_stream)
+    out = _run_main(monkeypatch, capsys, ["--cd", str(tmp_path), "--PROMPT", "go"])
+
+    assert out["agent_messages"] == "only answer"
+    assert "earlier_results" not in out
+
+
+def test_failed_background_turn_is_not_masked_by_earlier_answer(monkeypatch, capsys, tmp_path):
+    def fake_stream(*args, **kwargs):
+        yield _result(result="prompt answer")
+        yield _result(subtype="error_max_turns", is_error=True, errors=["Reached maximum number of turns (3)"])
+
+    monkeypatch.setattr(cb, "_stream_claude_output", fake_stream)
+    out = _run_main(monkeypatch, capsys, ["--cd", str(tmp_path), "--PROMPT", "go"])
+
+    assert out["success"] is False
+    assert out["error"] == "Reached maximum number of turns (3)"
+    assert out["earlier_results"] == ["prompt answer"]
+    assert "agent_messages" not in out
+
+
+@pytest.mark.parametrize(
+    ("final", "expected"),
+    [
+        (
+            {"subtype": "error_during_execution", "is_error": True, "errors": ["Request was aborted", " "]},
+            "Request was aborted",
+        ),
+        (
+            {"subtype": "error_max_budget_usd", "is_error": True, "errors": []},
+            "Claude reported an error (subtype=error_max_budget_usd)",
+        ),
+        (
+            {
+                "is_error": True,
+                "result": "",
+                "terminal_reason": "api_error",
+                "api_error": "rate_limit",
+                "api_error_status": 429,
+            },
+            "Claude reported an error (subtype=success, terminal_reason=api_error, api_error=rate_limit, "
+            "api_error_status=429)",
+        ),
+    ],
+)
+def test_error_result_without_text_reports_its_cause(monkeypatch, capsys, tmp_path, final, expected):
+    """error_* results carry `errors` instead of `result`, and a failed API call
+    can end as subtype=success + is_error with an empty result."""
+
+    def fake_stream(*args, **kwargs):
+        yield _result(**final)
+
+    monkeypatch.setattr(cb, "_stream_claude_output", fake_stream)
+    out = _run_main(monkeypatch, capsys, ["--cd", str(tmp_path), "--PROMPT", "go"])
+
+    assert out["success"] is False
+    assert out["error"] == expected
+
+
+def test_timeout_after_prompt_answer_keeps_it(monkeypatch, capsys, tmp_path):
+    """A deadline that fires while claude waits for background work must not
+    discard the answer it already wrote."""
+
+    def fake_stream(popen_cmd, workspace, env, timeout, stderr_sink, stdin_prompt=None, exit_status=None):
+        yield _result(result="prompt answer")
+        raise subprocess.TimeoutExpired(cmd=popen_cmd, timeout=5)
+
+    monkeypatch.setattr(cb, "_stream_claude_output", fake_stream)
+    out = _run_main(monkeypatch, capsys, ["--cd", str(tmp_path), "--PROMPT", "go", "--timeout", "5"])
+
+    assert out["success"] is False
+    assert "timed out" in out["error"]
+    assert out["earlier_results"] == ["prompt answer"]
+
+
 def test_timeout_failure_is_not_reported_as_success(monkeypatch, capsys, tmp_path):
     fixed_uuid = uuid.UUID("44444444-4444-4444-4444-444444444444")
 
-    def fake_stream(popen_cmd, workspace, env, timeout, stderr_sink, stdin_prompt=None):
+    def fake_stream(popen_cmd, workspace, env, timeout, stderr_sink, stdin_prompt=None, exit_status=None):
         yield _stream_event({"type": "system", "subtype": "init", "session_id": str(fixed_uuid)})
         stderr_sink.append("still running")
         raise subprocess.TimeoutExpired(cmd=popen_cmd, timeout=5, stderr="still running")
@@ -254,7 +357,7 @@ def test_timeout_failure_is_not_reported_as_success(monkeypatch, capsys, tmp_pat
 def test_timeout_reports_last_transport_error(monkeypatch, capsys, tmp_path):
     """A 502 during retry must be visible in the timeout envelope, not just the stream."""
 
-    def fake_stream(popen_cmd, workspace, env, timeout, stderr_sink, stdin_prompt=None):
+    def fake_stream(popen_cmd, workspace, env, timeout, stderr_sink, stdin_prompt=None, exit_status=None):
         yield _stream_event(
             {
                 "type": "system",
@@ -292,7 +395,7 @@ def test_timeout_reports_last_transport_error(monkeypatch, capsys, tmp_path):
 def test_timeout_without_retry_events_keeps_plain_error(monkeypatch, capsys, tmp_path):
     """Absent transport failures the timeout message stays unembellished."""
 
-    def fake_stream(popen_cmd, workspace, env, timeout, stderr_sink, stdin_prompt=None):
+    def fake_stream(popen_cmd, workspace, env, timeout, stderr_sink, stdin_prompt=None, exit_status=None):
         raise subprocess.TimeoutExpired(cmd=popen_cmd, timeout=5)
 
     monkeypatch.setattr(cb, "_stream_claude_output", fake_stream)
@@ -315,7 +418,7 @@ def test_timeout_without_retry_events_keeps_plain_error(monkeypatch, capsys, tmp
 def test_omitted_timeout_disables_bridge_deadline(monkeypatch, capsys, tmp_path):
     captured = {}
 
-    def fake_stream(popen_cmd, workspace, env, timeout, stderr_sink, stdin_prompt=None):
+    def fake_stream(popen_cmd, workspace, env, timeout, stderr_sink, stdin_prompt=None, exit_status=None):
         captured["timeout"] = timeout
         session_id = popen_cmd[popen_cmd.index("--session-id") + 1]
         yield _stream_event(
@@ -564,7 +667,7 @@ def test_shim_run_moves_prompt_to_stdin(monkeypatch, capsys, tmp_path):
     never reach cmd.exe."""
     captured = {}
 
-    def fake_stream(popen_cmd, workspace, env, timeout, stderr_sink, stdin_prompt=None):
+    def fake_stream(popen_cmd, workspace, env, timeout, stderr_sink, stdin_prompt=None, exit_status=None):
         captured["cmd"] = popen_cmd
         captured["stdin_prompt"] = stdin_prompt
         yield _stream_event(
@@ -622,10 +725,145 @@ def test_shim_stdin_prompt_bytes_are_delivered(monkeypatch):
     assert proc.kwargs["stdin"] is subprocess.PIPE
 
 
+def test_shim_stdin_prompt_bypasses_newline_translation(monkeypatch):
+    """Text-mode stdin turns "\\n" into "\\r\\n" on Windows, so the prompt is
+    written as UTF-8 bytes to the underlying buffer when one exists."""
+    proc = _FakeProcess()
+    proc.stdin.buffer = io.BytesIO()
+    prompt = "line 1\nline 2\r\n\u96ea"
+    monkeypatch.setattr(cb.subprocess, "Popen", lambda command, **kwargs: proc)
+
+    list(cb._stream_claude_output("cmdline", ".", {}, None, [], prompt))
+
+    for _ in range(100):
+        if proc.stdin.closed:
+            break
+        time.sleep(0.01)
+    assert proc.stdin.buffer.getvalue() == prompt.encode("utf-8")
+    assert proc.stdin.chunks == []
+    assert proc.stdin.closed
+
+
+@pytest.mark.parametrize("prompt", ["- fix the test\n- keep the diff small", "--", "--help"])
+def test_prompt_follows_end_of_options_marker(tmp_path, prompt):
+    """A prompt starting with "-" (e.g. a Markdown list) must not be parsed as
+    an option: Claude Code 2.1.353 exits with `error: unknown option`."""
+    args = SimpleNamespace(
+        PROMPT=prompt,
+        cd=tmp_path,
+        SESSION_ID="",
+        model="",
+        permission_mode="",
+        dangerously_skip_permissions=False,
+        timeout=None,
+    )
+
+    cmd, session_id = cb.build_claude_cmd(args)
+
+    assert cmd[-4:] == ["--session-id", session_id, "--", prompt]
+
+
+@pytest.mark.parametrize("prompt", ["-v please", "--", ""])
+def test_shim_run_drops_marker_with_prompt(monkeypatch, capsys, tmp_path, prompt):
+    captured = {}
+
+    def fake_stream(popen_cmd, workspace, env, timeout, stderr_sink, stdin_prompt=None, exit_status=None):
+        captured["cmd"] = popen_cmd
+        captured["stdin_prompt"] = stdin_prompt
+        yield _result(result="ok")
+
+    monkeypatch.setattr(cb, "_is_windows", lambda: True)
+    monkeypatch.setattr(cb, "_resolve_executable", lambda name, env: r"C:\npm\claude.cmd")
+    monkeypatch.setattr(cb, "_prepare_popen_cmd", lambda cmd, env: cmd)
+    monkeypatch.setattr(cb, "_stream_claude_output", fake_stream)
+    args = SimpleNamespace(
+        PROMPT=prompt,
+        cd=tmp_path,
+        SESSION_ID="",
+        model="",
+        permission_mode="",
+        dangerously_skip_permissions=False,
+        timeout=None,
+        stream_file="",
+        return_all_messages=False,
+    )
+
+    cb.cmd_run(args)
+    out = json.loads(capsys.readouterr().out)
+
+    assert out["success"] is True
+    assert captured["stdin_prompt"] == prompt
+    assert "--" not in captured["cmd"]
+    assert captured["cmd"][-2] == "--session-id"
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (FileNotFoundError(2, "No such file or directory"), "claude binary not found in PATH"),
+        (PermissionError(13, "Permission denied"), "could not run claude: [Errno 13] Permission denied"),
+        (OSError(7, "Argument list too long"), "could not run claude: [Errno 7] Argument list too long"),
+    ],
+)
+def test_launch_oserror_returns_envelope(monkeypatch, capsys, tmp_path, failure, expected):
+    def fail(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(cb.subprocess, "Popen", fail)
+    out = _run_main(monkeypatch, capsys, ["--cd", str(tmp_path), "--PROMPT", "go"])
+
+    assert out["success"] is False
+    assert out["error"] == expected
+    assert out["SESSION_ID"] == ""
+    assert Path(out["stream_file"]).is_file()
+
+
+def test_windows_long_command_line_is_not_reported_as_missing_binary():
+    """CreateProcess reports an over-long command line as FileNotFoundError
+    with winerror 206; that is not a missing binary."""
+    too_long = FileNotFoundError(2, "The filename or extension is too long")
+    too_long.winerror = 206
+
+    assert cb._launch_error(too_long).startswith("could not run claude:")
+
+
+@pytest.mark.parametrize(
+    ("failure", "returncode"),
+    [(FileNotFoundError(2, "No such file or directory"), 127), (PermissionError(13, "Permission denied"), 126)],
+)
+def test_passthrough_launch_oserror_returns_envelope(monkeypatch, capsys, failure, returncode):
+    def fail(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(cb, "_prepare_popen_cmd", lambda cmd, env: cmd)
+    monkeypatch.setattr(cb.subprocess, "run", fail)
+    out = _run_main(monkeypatch, capsys, ["mcp", "list"])
+
+    assert out["success"] is False
+    assert out["returncode"] == returncode
+    assert out["output"] == ""
+
+
+def test_augment_path_keeps_native_installer_first(monkeypatch, tmp_path):
+    """Prepending candidates one by one reversed them, so npm shadowed the
+    native installer when neither was on PATH."""
+    native = tmp_path / "native"
+    npm = tmp_path / "npm"
+    native.mkdir()
+    npm.mkdir()
+    monkeypatch.setattr(cb, "_is_windows", lambda: True)
+    monkeypatch.setattr(cb, "_get_windows_bin_paths", lambda: [native, npm, tmp_path / "absent"])
+    env = {"Path": str(tmp_path / "existing")}
+
+    cb._augment_path_env(env)
+
+    assert env["Path"].split(cb.os.pathsep) == [str(native), str(npm), str(tmp_path / "existing")]
+
+
 def test_posix_run_keeps_prompt_positional(monkeypatch, capsys, tmp_path):
     captured = {}
 
-    def fake_stream(popen_cmd, workspace, env, timeout, stderr_sink, stdin_prompt=None):
+    def fake_stream(popen_cmd, workspace, env, timeout, stderr_sink, stdin_prompt=None, exit_status=None):
         captured["cmd"] = popen_cmd
         captured["stdin_prompt"] = stdin_prompt
         yield _stream_event(
@@ -788,3 +1026,108 @@ def test_normal_completion_wait_timeout_triggers_tree_kill(monkeypatch):
     list(cb._stream_claude_output("cmdline", ".", {}, None, []))
 
     assert ["taskkill", "/T", "/F", "/PID", "6666"] in killed
+
+
+def test_build_claude_cmd_forwards_effort(tmp_path):
+    """Verify --effort parameter is forwarded to Claude CLI."""
+    args = SimpleNamespace(
+        PROMPT="test",
+        cd=tmp_path,
+        SESSION_ID="",
+        model="",
+        effort="high",
+        fallback_model="",
+        permission_mode="",
+        permission_prompts="",
+        dangerously_skip_permissions=False,
+        timeout=600.0,
+    )
+
+    cmd, _ = cb.build_claude_cmd(args)
+
+    assert "--effort" in cmd
+    assert cmd[cmd.index("--effort") + 1] == "high"
+
+
+def test_build_claude_cmd_forwards_fallback_model(tmp_path):
+    """Verify --fallback-model parameter is forwarded to Claude CLI."""
+    args = SimpleNamespace(
+        PROMPT="test",
+        cd=tmp_path,
+        SESSION_ID="",
+        model="sonnet",
+        effort="",
+        fallback_model="haiku",
+        permission_mode="",
+        permission_prompts="",
+        dangerously_skip_permissions=False,
+        timeout=600.0,
+    )
+
+    cmd, _ = cb.build_claude_cmd(args)
+
+    assert "--fallback-model" in cmd
+    assert cmd[cmd.index("--fallback-model") + 1] == "haiku"
+
+
+def test_build_claude_cmd_forwards_permission_prompts(tmp_path):
+    """Verify --permission-prompts parameter is forwarded to Claude CLI."""
+    args = SimpleNamespace(
+        PROMPT="test",
+        cd=tmp_path,
+        SESSION_ID="",
+        model="",
+        effort="",
+        fallback_model="",
+        permission_mode="",
+        permission_prompts="none",
+        dangerously_skip_permissions=False,
+        timeout=600.0,
+    )
+
+    cmd, _ = cb.build_claude_cmd(args)
+
+    assert "--permission-prompts" in cmd
+    assert cmd[cmd.index("--permission-prompts") + 1] == "none"
+
+
+def test_build_claude_cmd_omits_empty_optional_params(tmp_path):
+    """Verify empty values for optional params don't add flags to command."""
+    args = SimpleNamespace(
+        PROMPT="test",
+        cd=tmp_path,
+        SESSION_ID="",
+        model="",
+        effort="",
+        fallback_model="",
+        permission_mode="",
+        permission_prompts="",
+        dangerously_skip_permissions=False,
+        timeout=600.0,
+    )
+
+    cmd, _ = cb.build_claude_cmd(args)
+
+    assert "--effort" not in cmd
+    assert "--fallback-model" not in cmd
+    assert "--permission-prompts" not in cmd
+
+
+def test_argparse_rejects_invalid_effort(monkeypatch, capsys):
+    """Verify argparse rejects invalid --effort values."""
+    with pytest.raises(SystemExit):
+        _run_main(
+            monkeypatch,
+            capsys,
+            ["--cd", ".", "--PROMPT", "test", "--effort", "invalid"],
+        )
+
+
+def test_argparse_rejects_invalid_permission_prompts(monkeypatch, capsys):
+    """Verify argparse rejects invalid --permission-prompts values."""
+    with pytest.raises(SystemExit):
+        _run_main(
+            monkeypatch,
+            capsys,
+            ["--cd", ".", "--PROMPT", "test", "--permission-prompts", "invalid"],
+        )
